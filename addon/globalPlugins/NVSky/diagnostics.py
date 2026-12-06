@@ -1241,6 +1241,171 @@ def _probe_profile_test(rep):
     return "\n".join(lines)
 
 
+def _summarize(results, verbose):
+    failed = [label for label, passed in results if not passed]
+    if not failed:
+        return _Detail(f"all {len(results)} checks passed", "\n".join("ok: " + label for label, _passed in results))
+    lines = [f"{len(failed)} OF {len(results)} FAILED"]
+    lines += [("ok: " if passed else "FAILED: ") + label for label, passed in results if not passed or verbose]
+    return "\n".join(lines)
+
+
+def _add_case(results, label, func):
+    try:
+        results.append((label, bool(func())))
+    except Exception as e:
+        results.append((f"{label} (raised {type(e).__name__}: {_short(e)})", False))
+
+
+def _raises(exception, func, *args):
+    try:
+        func(*args)
+    except exception:
+        return True
+    return False
+
+
+def _probe_template_engine(rep):
+    from . import rowFormat as r
+    from . import tabSpecs
+    values = {
+        "user": "Alice", "message": "Thanks, will do!", "text": "Thanks, will do!", "when": "5 minutes ago",
+        "replyto": "", "embed": "", "reposts": "2",
+    }
+    results = []
+    case = lambda label, func: _add_case(results, label, func)
+    case("variables are filled", lambda: r.render("$user: $message $when", values) == "Alice: Thanks, will do! 5 minutes ago")
+    case("a group is left out when a variable in it is empty", lambda: r.render("[Reply to @$replyto: ]$text", values) == "Thanks, will do!")
+    case("a nested group that is empty leaves the outer one", lambda: r.render("a [b [$replyto] c] d", values) == "a b c d")
+    case("an empty variable drops its whole group", lambda: r.render("[a $replyto [$user] b]", values) == "")
+    case("escapes and a lone dollar sign", lambda: r.render("\\$5 \\[x\\] costs $ 5", values) == "$5 [x] costs $ 5")
+    case("braces end a variable name", lambda: r.render("${user}s", values) == "Alices")
+    case("columns split at |, empty columns stay", lambda: r.render_cells("$user | $replyto | $when", values) == ["Alice", "", "5 minutes ago"])
+    case("the row joins the non-empty columns", lambda: r.render("$user | $replyto | $when", values) == "Alice; 5 minutes ago")
+    case("| is literal in a group and after a backslash", lambda: r.render_cells("[x|$user] a \\| b", values) == ["x|Alice a | b"])
+    for bad in ("[abc", "abc]", "${", "${a-b}"):
+        case(f"{bad!r} is a template error", lambda bad=bad: _raises(r.TemplateError, r.compile_template, bad))
+    case("validate: fine, unknown, broken", lambda: r.validate("[$user]", {"user"}) is None
+         and r.validate("$nope", {"user"}) and r.validate("[$user", {"user"}))
+    names = [name for name, _description in tabSpecs._variables()]
+    sample = tabSpecs.post_values(tabSpecs._sample_post())
+    case("every variable of the editor has a value", lambda: set(names) == set(sample))
+    case("the default post template has 4 columns and known variables",
+         lambda: r.validate(tabSpecs.DEFAULT_POST_TEMPLATE, names) is None
+         and len(r.render_cells(tabSpecs.DEFAULT_POST_TEMPLATE, sample)) == 4)
+    case("the default post template reads the author", lambda: "Alice" in r.render(tabSpecs.DEFAULT_POST_TEMPLATE, sample))
+    case("split_columns gives the nodes of each column", lambda: len(r.split_columns("$a | $b | c")) == 3 and r.split_columns("[x") == [])
+    case("sole_variable: a column of one variable only", lambda: [r.sole_variable(c) for c in r.split_columns(" $user | [$a] | $a$b | text | ${when} ")] == ["user", None, None, None, "when"])
+    case("a tab without its own template uses the default", lambda: tabSpecs.effective_template({}) == tabSpecs.DEFAULT_POST_TEMPLATE
+         and tabSpecs.effective_template(None) == tabSpecs.DEFAULT_POST_TEMPLATE)
+    case("the template of a tab is used, a broken or empty one is not", lambda: tabSpecs.effective_template({"template": "$user"}) == "$user"
+         and tabSpecs.effective_template({"template": "[$user"}) == tabSpecs.DEFAULT_POST_TEMPLATE
+         and tabSpecs.effective_template({"template": "  "}) == tabSpecs.DEFAULT_POST_TEMPLATE)
+    default = tabSpecs.DEFAULT_POST_TEMPLATE
+    known = tabSpecs._variable_headers()
+    case("the default template gives the four known headers", lambda: tabSpecs.column_headers(default) == [known["embed"], known["user"], known["message"], known["when"]])
+    case("a mixed column is Column N, a single mixed column is Post", lambda: tabSpecs.column_headers("$user | $text $when")[1] != known["user"]
+         and "2" in tabSpecs.column_headers("$user | $text $when")[1]
+         and len(tabSpecs.column_headers("$user $text")) == 1 and tabSpecs.column_headers("$user $text") != tabSpecs.column_headers("$user"))
+    case("there is one width and one header per column", lambda: all(
+        len(tabSpecs.column_widths(t)) == len(tabSpecs.column_headers(t)) for t in (default, "$user", "$a | $b | $c", "$user $text")))
+    case("the time columns are those that use $when", lambda: tabSpecs.time_columns(default) == [3]
+         and tabSpecs.time_columns("[$when] | $user | $when") == [0, 2] and tabSpecs.time_columns("$user") == [])
+    case("the text column holds $message, else $text, else it is the first", lambda: tabSpecs.text_column(default) == 2
+         and tabSpecs.text_column("$text | $user") == 0 and tabSpecs.text_column("$user | $text") == 1
+         and tabSpecs.text_column("$user | $when") == 0)
+    cells = tabSpecs.row_cells(tabSpecs._sample_post(), default)
+    case("the default template makes 4 cells: embed, author, message, time", lambda: len(cells) == 4 and "A cat" in cells[0]
+         and cells[1] == "Alice" and "Thanks, will do!" in cells[2] and cells[3])
+    for kind in ("notification", "message", "user"):
+        kindNames = [n for n, _description in tabSpecs.variables_for(kind)]
+        kindTemplate = tabSpecs.DEFAULT_TEMPLATES[kind]
+        kindSample = tabSpecs.sample_values(kind)
+        kindColumns = r.split_columns(kindTemplate)
+        case(f"{kind}: the default template is valid and every variable has a value", lambda t=kindTemplate, n=kindNames, s=kindSample:
+             r.validate(t, n) is None and set(n) <= set(s))
+        case(f"{kind}: the default template gives one header, one width and one cell per column", lambda k=kind, t=kindTemplate, c=kindColumns, s=kindSample:
+             len(tabSpecs.column_headers(t, k)) == len(tabSpecs.column_widths(t, k)) == len(c) == len(r.render_cells(t, s))
+             and any(r.render_cells(t, s)))
+        case(f"{kind}: the default headers are those of its variables", lambda k=kind, t=kindTemplate, c=kindColumns:
+             tabSpecs.column_headers(t, k) == [tabSpecs._headers_for(k)[r.sole_variable(col)] for col in c])
+        case(f"{kind}: a template of the tab wins, a broken one falls back", lambda k=kind, t=kindTemplate:
+             tabSpecs.effective_template({"template": "$" + tabSpecs.variables_for(k)[0][0]}, k) == "$" + tabSpecs.variables_for(k)[0][0]
+             and tabSpecs.effective_template({"template": "[x"}, k) == t)
+    return _summarize(results, rep.verbose)
+
+
+def _probe_post_filter(rep):
+    from . import postFilter
+    from . import tabSpecs
+    J = json.dumps
+
+    def post(**fields):
+        row = {"uri": "u"}
+        row.update(fields)
+        return row
+
+    def kinds(row):
+        return set(postFilter.post_kinds(dict(row)))
+
+    def passes(row, state):
+        return postFilter.passes(dict(row), postFilter.clean(state))
+
+    images = post(embed_json=J({"$type": "app.bsky.embed.images", "images": [{"alt": ""}]}))
+    video = post(embed_json=J({"$type": "app.bsky.embed.video", "video_alt": None}))
+    quote = post(embed_json=J({"$type": "app.bsky.embed.record"}))
+    quoteImages = post(embed_json=J({"$type": "app.bsky.embed.recordWithMedia", "images": [{"alt": "a"}]}))
+    gif = post(embed_json=J({"$type": "app.bsky.embed.external", "link_url": "https://media.tenor.com/x.gif"}))
+    link = post(embed_json=J({"$type": "app.bsky.embed.external", "link_url": "https://example.com"}))
+    repost, reply, plain = post(is_repost=1), post(reply_parent_uri="at://p"), post(text="hi")
+    warned = post(labels_json=J(["porn"]))
+    results = []
+    case = lambda label, func: _add_case(results, label, func)
+    case("each kind is recognised", lambda: (
+        kinds(images) == {"images"} and kinds(video) == {"videos"} and kinds(quote) == {"quotes"}
+        and kinds(gif) == {"gifs"} and kinds(link) == {"links"} and kinds(repost) == {"reposts"}
+        and kinds(reply) == {"replies"} and kinds(warned) == {"warned"} and kinds(plain) == set()))
+    case("a quote with images is both", lambda: kinds(quoteImages) == {"quotes", "images"})
+    case("bad JSON and other labels give no kind", lambda: kinds(post(embed_json="x", labels_json="y")) == set()
+         and kinds(post(labels_json=J(["spam"]))) == set())
+    case("no setting shows everything", lambda: passes(plain, {}) and passes(repost, {}))
+    case("hide drops that kind only", lambda: not passes(repost, {"reposts": "hide"}) and passes(plain, {"reposts": "hide"}))
+    case("show only keeps that kind only", lambda: passes(repost, {"reposts": "only"}) and not passes(plain, {"reposts": "only"}))
+    case("several show-only kinds add up", lambda: passes(images, {"images": "only", "videos": "only"})
+         and passes(video, {"images": "only", "videos": "only"}) and not passes(plain, {"images": "only", "videos": "only"}))
+    case("hide wins over show only", lambda: not passes(quoteImages, {"images": "hide", "quotes": "only"}))
+    case("clean drops unknown kinds and settings", lambda: postFilter.clean({"reposts": "show", "bogus": "hide", "gifs": "only"}) == {"gifs": "only"})
+    case("the editor lists the same kinds in the same order", lambda: [k for k, _label in tabSpecs._post_filter_kinds()] == list(postFilter.KIND_KEYS))
+    return _summarize(results, rep.verbose)
+
+
+def _probe_sound_events(rep):
+    from . import postText
+    J = json.dumps
+
+    def events(embed):
+        return postText._embed_sound_events(J(embed) if embed is not None else None)
+
+    results = []
+    case = lambda label, func: _add_case(results, label, func)
+    images = {"images": [{"alt": ""}]}
+    case("no embed gives no sound", lambda: events(None) == [])
+    case("an image post gives one sound", lambda: events({"$type": "app.bsky.embed.images", **images}) == ["embed_image"])
+    case("a plain quote gives the quote sound", lambda: events({"$type": "app.bsky.embed.record"}) == ["embed_quote"])
+    case("a quote with images gives quote, then image", lambda: events(
+        {"$type": "app.bsky.embed.recordWithMedia", **images}) == ["embed_quote", "embed_image"])
+    case("a quote with a video gives quote, then video", lambda: events(
+        {"$type": "app.bsky.embed.recordWithMedia", "video_url": "https://example.com/p.m3u8"}) == ["embed_quote", "embed_video"])
+    case("a quote with a link gives quote, then link", lambda: events(
+        {"$type": "app.bsky.embed.recordWithMedia", "link_url": "https://example.com"}) == ["embed_quote", "embed_link"])
+    case("a quote with a GIF gives quote, then GIF", lambda: events(
+        {"$type": "app.bsky.embed.recordWithMedia", "link_url": "https://media.tenor.com/x.gif"}) == ["embed_quote", "embed_gif"])
+    case("a quote with media of unknown kind gives the quote sound once", lambda: events(
+        {"$type": "app.bsky.embed.recordWithMedia"}) == ["embed_quote"])
+    case("unreadable embed data gives no sound", lambda: postText._embed_sound_events("not json") == [])
+    return _summarize(results, rep.verbose)
+
+
 def run_probe(options):
     rep = _Report(options)
     rep.add("NVSky diagnostics report " + time.strftime("%Y-%m-%d %H:%M:%S"))
@@ -1254,6 +1419,9 @@ def run_probe(options):
     rep.step("Database self-check (temporary folder)", _probe_db_selfcheck, confirmed=True)
     rep.step("Account switching logic", _probe_account_cycle, confirmed=True)
     rep.step("Background sync selection", _probe_bg_selection, confirmed=True)
+    rep.step("Row template engine and tab columns", _probe_template_engine, confirmed=True)
+    rep.step("Post filter kinds", _probe_post_filter, confirmed=True)
+    rep.step("Sounds of an embed", _probe_sound_events, confirmed=True)
     rep.step("Sound pack coverage", _probe_soundpack)
 
     account = db.get_active_account()

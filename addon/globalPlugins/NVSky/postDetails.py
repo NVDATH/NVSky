@@ -209,5 +209,8 @@ def show_post_details(parent, title, text, rows=None, post=None):
     try:
         dlg.ShowModal()
     finally:
-        dlg.Destroy()
+        try:
+            dlg.Destroy()
+        except RuntimeError:
+            pass
         gui.mainFrame.postPopup()

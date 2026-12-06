@@ -25,6 +25,7 @@ CONFIDENCE. An account that never opened Chat in the official app may
 not have DMs enabled server-side yet (see client.get_chat_client).
 """
 import json
+import webbrowser
 
 import traceback
 
@@ -36,8 +37,11 @@ from logHandler import log
 
 from . import client
 from . import db
-from .feedWindow import RemovableTabMixin
+from .feedWindow import RemovableTabMixin, TabProfileMixin
+from .postText import _announce_now, _post_web_url
 from .chatDialogs import JoinRequestsDialog, InviteLinkDialog, ManageGroupMembersDialog
+from . import rowFormat
+from . import tabSpecs
 from . import timeutils
 from . import uiutil
 from . import soundpack
@@ -50,6 +54,20 @@ CHAT_MESSAGE_MAX_LENGTH = 1000
 # Kept under the ~511-char native ListCtrl cell limit with a margin (astral
 # emoji count double on Windows). NVDA reads both columns of a row anyway.
 MESSAGE_COLUMN_SPLIT_THRESHOLD = 450
+
+
+CHAT_FILTER_CHOICES = [
+    # Translators: Chat conversation filter choice: every conversation.
+    ("all", _("All")),
+    # Translators: Chat conversation filter choice: conversations with unread messages.
+    ("unread", _("Unread")),
+    # Translators: Chat conversation filter choice: one-to-one conversations.
+    ("direct", _("Direct")),
+    # Translators: Chat conversation filter choice: group conversations.
+    ("groups", _("Groups")),
+    # Translators: Chat conversation filter choice: message requests not accepted yet.
+    ("requests", _("Requests")),
+]
 
 
 def _split_for_columns(text):
@@ -202,7 +220,7 @@ def _show_message_dialog(parent, title, text):
     dlg.Destroy()
 
 
-class _ChatMessagePanelMixin:
+class _ChatMessagePanelMixin(TabProfileMixin):
     """
     Shared behavior for anything that displays "the currently selected
     conversation's" message list -- ChatWindow's message pane and
@@ -226,17 +244,81 @@ class _ChatMessagePanelMixin:
                                               what's on screen
     """
 
+    TEMPLATE_KIND = "message"
+
+    def _messageTemplate(self):
+        return tabSpecs.effective_template(self._getProfile(), "message")
+
     def _buildMessageListColumns(self):
-        # Translators: Column header for a chat message's emoji reactions.
-        self.messageList.InsertColumn(0, _("Reactions"), width=100)
-        # Translators: Column header for who sent a chat message.
-        self.messageList.InsertColumn(1, _("From"), width=140)
-        # Translators: Column header for a chat message's text.
-        self.messageList.InsertColumn(2, _("Message"), width=350)
-        # Translators: Column header for the overflow of a long chat message's text.
-        self.messageList.InsertColumn(3, _("Message (more)"), width=250)
-        # Translators: Column header for when a chat message was sent.
-        self.messageList.InsertColumn(4, _("Sent"), width=140)
+        template = self._messageTemplate()
+        self._messageColumnsTemplate = template
+        headers = tabSpecs.column_headers(template, "message")
+        widths = tabSpecs.column_widths(template, "message")
+        for index, (header, width) in enumerate(zip(headers, widths)):
+            self.messageList.InsertColumn(index, header, width=width)
+
+    def _replyPreviewText(self, message):
+        text = message.get("reply_to_text")
+        if not text and message.get("reply_to_message_id"):
+            original = next(
+                (m for m in getattr(self, "_currentMessages", []) if m.get("message_id") == message["reply_to_message_id"]),
+                None,
+            )
+            text = original.get("text") if original else ""
+        return uiutil.single_line(text or "")[:30]
+
+    def _messageValues(self, message, split=True):
+        """Variable values of one message. split=False keeps a long message whole (for speaking and copying)."""
+        text = uiutil.single_line(self._messageDisplayText(message))
+        main, more = _split_for_columns(text) if split else (text, "")
+        return {
+            "reactions": _describe_reactions(message.get("reactions_json")),
+            "from": self._messageFromLabel(message),
+            "message": main,
+            "more": more,
+            "text": uiutil.single_line(message.get("text") or ""),
+            "replyto": self._replyPreviewText(message),
+            "shared": _describe_message_embed(message.get("embed_json")),
+            # Translators: Placeholder shown for a message still being sent.
+            "when": _format_time(message["sent_at"]) if message.get("sent_at") else _("Sending..."),
+        }
+
+    def _messageCells(self, message):
+        return rowFormat.render_cells(self._messageTemplate(), self._messageValues(message))
+
+    def _setMessageRow(self, index, message, insert=False):
+        cells = self._messageCells(message)
+        if insert:
+            self.messageList.InsertItem(index, cells[0])
+        else:
+            self.messageList.SetItem(index, 0, cells[0])
+        for column in range(1, len(cells)):
+            self.messageList.SetItem(index, column, cells[column])
+
+    def _focusedMessageValues(self):
+        messages = getattr(self, "_currentMessages", [])
+        index = _focused_list_index(self.messageList)
+        if 0 <= index < len(messages) and messages[index].get("message_id"):
+            return self._messageValues(messages[index], split=False)
+        return None
+
+    def _applyMessageTemplateColumns(self):
+        if self._messageTemplate() == getattr(self, "_messageColumnsTemplate", None):
+            return
+        self.messageList.Freeze()
+        try:
+            self.messageList.DeleteAllColumns()
+            self._buildMessageListColumns()
+        finally:
+            self.messageList.Thaw()
+
+    def applyTabEdit(self, profile):
+        if not self._storeTemplate(profile, "message"):
+            return
+        self._applyMessageTemplateColumns()
+        self._reloadMessagesIfCurrent(self._currentConvoId)
+        # Translators: Announced after the row template of a tab was changed.
+        _announce_now(_("Row template applied."))
 
     def _notifyConvoChanged(self, convoId):
         # Cross-tab live sync: every OTHER open panel showing this
@@ -337,14 +419,8 @@ class _ChatMessagePanelMixin:
         if not (0 <= index < len(messages)):
             return ""
         message = messages[index]
-        parts = [
-            _describe_reactions(message.get("reactions_json")),
-            self._messageFromLabel(message),
-            self._messageDisplayText(message),
-            # Translators: Placeholder shown for a message still being sent.
-            _format_time(message["sent_at"]) if message.get("sent_at") else _("Sending..."),
-        ]
-        return ", ".join(p for p in parts if p)
+        cells = rowFormat.render_cells(self._messageTemplate(), self._messageValues(message, split=False))
+        return ", ".join(c for c in cells if c)
 
     def _copyFocusedMessageRow(self):
         text = self._messageRowText(_focused_list_index(self.messageList))
@@ -444,6 +520,74 @@ class _ChatMessagePanelMixin:
         # Translators: Title of the full-message-text dialog. {} is who sent the message.
         _show_message_dialog(self, _("Message from {}").format(fromLabel), text)
 
+    def _sharedPostUrl(self, message):
+        try:
+            embed = json.loads(message.get("embed_json") or "{}")
+        except (ValueError, TypeError):
+            return ""
+        uri = embed.get("quoted_uri") if isinstance(embed, dict) else None
+        if not uri:
+            return ""
+        return _post_web_url(uri, embed.get("quoted_author_handle") or uri.replace("at://", "").split("/")[0])
+
+    def _openSharedPost(self, message):
+        url = self._sharedPostUrl(message)
+        if not url:
+            # Translators: Announced when a chat message has no shared post to open.
+            nvdaUi.message(_("This message has no shared post."))
+            return
+        # Translators: Announced when the post shared in a chat message is opened on bsky.app in the browser.
+        _announce_now(_("Opening the shared post in the browser."))
+        webbrowser.open(url)
+
+    def onLoadOlderMessages(self):
+        convoId = self._currentConvoId
+        if not convoId or self._account is None:
+            # Translators: Announced when F5 is pressed with no conversation selected.
+            nvdaUi.message(_("Select a conversation first."))
+            return
+        if getattr(self, "_loadingOlder", False):
+            # Translators: Announced when older messages are asked for while they are already loading.
+            nvdaUi.message(_("Already loading older messages, please wait..."))
+            return
+        self._loadingOlder = True
+        # Translators: Announced while older messages of a conversation are fetched.
+        nvdaUi.message(_("Loading older messages, please wait..."))
+        soundpack.start_progress()
+        accountId = self._account["id"]
+
+        def worker():
+            try:
+                atprotoClient = client.get_client_for_active_account()
+                count = client.sync_older_messages(atprotoClient, accountId, convoId)
+                error = None
+            except Exception as e:
+                count = 0
+                error = str(e)
+            wx.CallAfter(self._onLoadOlderDone, convoId, count, error)
+
+        uiutil.start_worker(worker, progress=False)
+
+    @uiutil.safe_ui_callback
+    def _onLoadOlderDone(self, convoId, count, error):
+        self._loadingOlder = False
+        soundpack.stop_progress()
+        if error:
+            log.error(f"NVSky: loading older messages failed: {error}")
+            soundpack.play("error")
+            # Translators: Announced when fetching older messages fails. {} is the error message.
+            nvdaUi.message(_("Could not load older messages: {}").format(error))
+            return
+        if count <= 0:
+            soundpack.play("boundary")
+            # Translators: Announced when a conversation has no older messages to load.
+            nvdaUi.message(_("No older messages."))
+            return
+        self._reloadMessagesIfCurrent(convoId)
+        self._notifyConvoChanged(convoId)
+        # Translators: Announced after older messages were loaded. {} is how many.
+        nvdaUi.message(_("{} older messages loaded.").format(count))
+
     def _deleteMessageForSelf(self, message):
         convoId = self._currentConvoId
         messageId = message["message_id"]
@@ -496,7 +640,7 @@ class _ChatMessagePanelMixin:
         messages = getattr(self, "_currentMessages", [])
         for i, m in enumerate(messages):
             if m.get("message_id") == message.get("message_id"):
-                self.messageList.SetItem(i, 0, _describe_reactions(reactionsJson))
+                self._setMessageRow(i, message)
                 break
         nvdaUi.message(announcement)
         self._notifyConvoChanged(convoId)
@@ -619,14 +763,21 @@ class _ChatMessagePanelMixin:
         reactItem = menu.Append(wx.ID_ANY, _("R&eact..."))
         # Translators: Context menu item to copy a chat message's text.
         copyItem = menu.Append(wx.ID_ANY, _("&Copy text"))
+        # Translators: Context menu item to load older messages of the conversation.
+        olderItem = menu.Append(wx.ID_ANY, _("&Load older messages"))
         # Translators: Context menu item to view a chat message's full, unsplit text.
         showItem = menu.Append(wx.ID_ANY, _("Sho&w message..."))
+        if self._sharedPostUrl(message):
+            # Translators: Context menu item to open the post shared in a chat message on bsky.app.
+            openSharedItem = menu.Append(wx.ID_ANY, _("&Open shared post"))
+            self.Bind(wx.EVT_MENU, lambda e: self._openSharedPost(message), openSharedItem)
         # Translators: Context menu item to delete a chat message for yourself only.
         deleteItem = menu.Append(wx.ID_ANY, _("&Delete for me..."))
 
         self.Bind(wx.EVT_MENU, lambda e: self._startReply(message), replyItem)
         self.Bind(wx.EVT_MENU, lambda e: self._reactToMessage(convoId, message), reactItem)
         self.Bind(wx.EVT_MENU, lambda e: self._copyMessageText(message), copyItem)
+        self.Bind(wx.EVT_MENU, lambda e: self.onLoadOlderMessages(), olderItem)
         self.Bind(wx.EVT_MENU, lambda e: self._showFullMessage(message), showItem)
         self.Bind(wx.EVT_MENU, lambda e: self._deleteMessageForSelf(message), deleteItem)
 
@@ -669,16 +820,6 @@ class _ChatMessagePanelMixin:
         # resync below (send_message's echoed response can't be used).
         newestFirst = getattr(self, "_messagesNewestFirst", False)
         tempIndex = 0 if newestFirst else self.messageList.GetItemCount()
-        mainText, moreText = _split_for_columns(text)
-        self.messageList.InsertItem(tempIndex, "")
-        # Translators: Sender label shown for your own message rows in the chat message list.
-        self.messageList.SetItem(tempIndex, 1, _("You"))
-        self.messageList.SetItem(tempIndex, 2, mainText)
-        self.messageList.SetItem(tempIndex, 3, moreText)
-        self.messageList.SetItem(tempIndex, 4, _("Sending..."))
-        self.messageList.Focus(tempIndex)
-        self.messageList.Select(tempIndex)
-        self.messageList.EnsureVisible(tempIndex)
         if not hasattr(self, "_currentMessages"):
             self._currentMessages = []
         # is_read=1: my own message (the resynced row gets it via reconcile too).
@@ -686,6 +827,10 @@ class _ChatMessagePanelMixin:
             "message_id": None, "sender_did": self._account["did"], "text": text, "sent_at": None, "is_read": 1,
         }
         self._currentMessages.insert(0, tempMessage) if newestFirst else self._currentMessages.append(tempMessage)
+        self._setMessageRow(tempIndex, tempMessage, insert=True)
+        self.messageList.Focus(tempIndex)
+        self.messageList.Select(tempIndex)
+        self.messageList.EnsureVisible(tempIndex)
         soundpack.play("send_message")
         # Delayed so the confirmation doesn't land on the same instant as the keypress.
         # Translators: Announced after sending a chat message.
@@ -807,6 +952,8 @@ class _ChatMessagePanelMixin:
             self._copyMessageText(message)
         elif actionId == "message_show":
             self._showFullMessage(message)
+        elif actionId == "message_open_shared":
+            self._openSharedPost(message)
         elif actionId == "message_delete":
             self._deleteMessageForSelf(message)
 
@@ -821,6 +968,9 @@ class _ChatMessagePanelMixin:
             return
         if keymap.matches(evt, "chat_check_all"):
             self.onCheckAllConvos()
+            return
+        if keymap.matches(evt, "chat_load_older"):
+            self.onLoadOlderMessages()
             return
         if keymap.matches(evt, "check_updates"):
             self.onRefreshSelectedConvo()
@@ -869,8 +1019,19 @@ class ChatWindow(_ChatMessagePanelMixin, wx.Panel):
         self._currentConvoId = None
         self._suppressFocusEvents = False
         self._suppressConvoSelectEvents = False
+        savedFilter = db.get_ui_state("chat_filter")
+        self._chatFilter = savedFilter if savedFilter in [key for key, _label in CHAT_FILTER_CHOICES] else "all"
 
         sizer = wx.BoxSizer(wx.VERTICAL)
+
+        filterRow = wx.BoxSizer(wx.HORIZONTAL)
+        # Translators: Label of the conversation filter in the Chat tab.
+        filterLabel = wx.StaticText(self, label=_("&Filter:"))
+        self.filterChoice = wx.Choice(self, choices=[label for _key, label in CHAT_FILTER_CHOICES])
+        self.filterChoice.SetSelection([key for key, _label in CHAT_FILTER_CHOICES].index(self._chatFilter))
+        filterRow.Add(filterLabel, flag=wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, border=5)
+        filterRow.Add(self.filterChoice)
+        sizer.Add(filterRow, flag=wx.LEFT | wx.RIGHT | wx.TOP, border=10)
 
         splitRow = wx.BoxSizer(wx.HORIZONTAL)
 
@@ -953,6 +1114,7 @@ class ChatWindow(_ChatMessagePanelMixin, wx.Panel):
 
         self.SetSizer(sizer)
 
+        self.filterChoice.Bind(wx.EVT_CHOICE, self.onFilterChanged)
         self.convoTree.Bind(wx.EVT_TREE_SEL_CHANGED, self.onConvoSelected)
         self.convoTree.Bind(wx.EVT_TREE_ITEM_MENU, self.onConvoContextMenu)
         self.messageList.Bind(wx.EVT_CONTEXT_MENU, self.onMessageContextMenu)
@@ -1000,10 +1162,15 @@ class ChatWindow(_ChatMessagePanelMixin, wx.Panel):
             return
         if not self.messageList.IsShownOnScreen():
             return
+        columns = tabSpecs.time_columns(self._messageTemplate())
+        if not columns:
+            return
         for i, message in enumerate(getattr(self, "_currentMessages", [])):
-            sentAt = message.get("sent_at")
-            if sentAt:  # skip the still-"Sending..." optimistic row
-                self.messageList.SetItem(i, 4, _format_time(sentAt))
+            if message.get("sent_at"):  # skip the still-"Sending..." optimistic row
+                cells = self._messageCells(message)
+                for column in columns:
+                    if column < len(cells):
+                        self.messageList.SetItem(i, column, cells[column])
 
     def _updateTitle(self):
         # Same pattern as FeedListMixin._updateTitle in feedWindow.py --
@@ -1034,7 +1201,7 @@ class ChatWindow(_ChatMessagePanelMixin, wx.Panel):
                 allConvos = db.get_convos(self._account["id"]) if self._account else []
                 requests = [c for c in allConvos if c.get("status") == "request"]
                 accepted = [c for c in allConvos if c.get("status") != "request"]
-                self._convos = requests + accepted
+                self._convos = [c for c in requests + accepted if self._convoVisible(c)]
                 self._membersByConvo = {
                     c["convo_id"]: db.get_convo_members(self._account["id"], c["convo_id"])
                     for c in self._convos
@@ -1243,14 +1410,7 @@ class ChatWindow(_ChatMessagePanelMixin, wx.Panel):
             self._suppressFocusEvents = True
             try:
                 for i, message in enumerate(messages):
-                    fromLabel = self._messageFromLabel(message)
-                    text = uiutil.single_line(self._messageDisplayText(message))
-                    mainText, moreText = _split_for_columns(text)
-                    self.messageList.InsertItem(i, _describe_reactions(message.get("reactions_json")))
-                    self.messageList.SetItem(i, 1, fromLabel)
-                    self.messageList.SetItem(i, 2, mainText)
-                    self.messageList.SetItem(i, 3, moreText)
-                    self.messageList.SetItem(i, 4, _format_time(message.get("sent_at")))
+                    self._setMessageRow(i, message, insert=True)
                 if messages:
                     targetIndex = None
                     if previousMessageId is not None:
@@ -1330,13 +1490,43 @@ class ChatWindow(_ChatMessagePanelMixin, wx.Panel):
         convoId = self.convoTree.GetItemData(item)
         return next((c for c in self._convos if c["convo_id"] == convoId), None)
 
-    def _selectConvoById(self, convoId):
+    def _convoVisible(self, convo):
+        mode = self._chatFilter
+        isRequest = convo.get("status") == "request"
+        if mode == "unread":
+            return bool(self._account) and db.get_unread_message_count(self._account["id"], convo["convo_id"]) > 0
+        if mode == "direct":
+            return not isRequest and not convo.get("is_group")
+        if mode == "groups":
+            return not isRequest and bool(convo.get("is_group"))
+        if mode == "requests":
+            return isRequest
+        return True
+
+    def onFilterChanged(self, evt):
+        key = CHAT_FILTER_CHOICES[self.filterChoice.GetSelection()][0]
+        if key == self._chatFilter:
+            return
+        self._chatFilter = key
+        db.set_ui_state("chat_filter", key)
+        self._loadFromCache()
+        # Translators: Announced after the chat conversation filter changed. {} is how many conversations match.
+        nvdaUi.message(_("{} conversations.").format(len(self._convos)))
+
+    def _selectConvoById(self, convoId, reveal=False):
         item, cookie = self.convoTree.GetFirstChild(self._convoRoot)
         while item.IsOk():
             if self.convoTree.GetItemData(item) == convoId:
                 self.convoTree.SelectItem(item)
                 return
             item, cookie = self.convoTree.GetNextChild(self._convoRoot, cookie)
+        if reveal and self._chatFilter != "all":
+            # A conversation opened from elsewhere that the filter hides: show everything.
+            self._chatFilter = "all"
+            self.filterChoice.SetSelection(0)
+            db.set_ui_state("chat_filter", "all")
+            self._loadFromCache()
+            self._selectConvoById(convoId)
 
     # ---------------- conversation-level actions ----------------
 
@@ -1526,7 +1716,7 @@ class ChatWindow(_ChatMessagePanelMixin, wx.Panel):
         # instead of waiting on a full onCheckForUpdates() resync.
         db.set_convo_status(self._account["id"], convoId, "accepted")
         self._loadFromCache()
-        self._selectConvoById(convoId)
+        self._selectConvoById(convoId, True)
         # Translators: Announced after accepting a chat message request.
         nvdaUi.message(_("Accepted."))
 
@@ -1549,7 +1739,7 @@ class ChatWindow(_ChatMessagePanelMixin, wx.Panel):
         # Roll back -- the server never actually accepted it.
         db.set_convo_status(self._account["id"], convoId, "request")
         self._loadFromCache()
-        self._selectConvoById(convoId)
+        self._selectConvoById(convoId, True)
         # Translators: Announced when a conversation action fails. {} is the error message.
         nvdaUi.message(_("Action failed: {}").format(error))
 
@@ -1990,7 +2180,7 @@ class ConvoTabWindow(RemovableTabMixin, _ChatMessagePanelMixin, wx.Panel):
                     break
 
     def onTabRenamed(self, newName):
-        # MainWindow.renameCurrentTab() calls this (if present) right
+        # MainWindow._applyTabName() calls this (if present) right
         # after updating panel.TAB_NAME in memory -- persists the new
         # name into this tab's existing db.get_open_temp_tabs() entry
         # so it survives past this session.
@@ -2079,14 +2269,7 @@ class ConvoTabWindow(RemovableTabMixin, _ChatMessagePanelMixin, wx.Panel):
         self._suppressFocusEvents = True
         try:
             for i, message in enumerate(messages):
-                fromLabel = self._messageFromLabel(message)
-                text = uiutil.single_line(self._messageDisplayText(message))
-                mainText, moreText = _split_for_columns(text)
-                self.messageList.InsertItem(i, _describe_reactions(message.get("reactions_json")))
-                self.messageList.SetItem(i, 1, fromLabel)
-                self.messageList.SetItem(i, 2, mainText)
-                self.messageList.SetItem(i, 3, moreText)
-                self.messageList.SetItem(i, 4, _format_time(message.get("sent_at")))
+                self._setMessageRow(i, message, insert=True)
             if messages:
                 targetIndex = None
                 if previousMessageId is not None:

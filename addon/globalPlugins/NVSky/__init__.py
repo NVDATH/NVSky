@@ -37,7 +37,9 @@ from . import uiutil
 from . import soundpack
 from . import attachments
 from . import jetstream
+from . import postFilter
 from . import timeutils
+from .postText import _label_visibility
 from .settings import NVSkySettingsDialog, LoginDialog
 from .feedWindow import FeedWindow, FeedListMixin
 from .notificationsWindow import NotificationsWindow
@@ -121,9 +123,20 @@ def _next_account_id(accounts, activeId, delta):
     return ids[(start + delta) % len(ids)]
 
 
-def switch_account(account_id):
+def switch_account(account_id, after_menu=False):
     if _activePlugin is not None:
-        return _activePlugin.switch_account(account_id)
+        return _activePlugin.switch_account(account_id, after_menu)
+    return False
+
+
+def account_choices():
+    """[(account id, menu text)] with unread counts, for the accounts menu."""
+    return _activePlugin._trayAccountChoices() if _activePlugin is not None else []
+
+
+def reopen_temp_tab(entry, position=None):
+    if _activePlugin is not None:
+        return _activePlugin.reopenTempTab(entry, position)
     return False
 
 
@@ -235,7 +248,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
     def event_gainFocus(self, obj, nextHandler):
         try:
-            skip = uiutil.jump_title_suppressed(obj.name)
+            skip = uiutil.refocus_guarded(obj) or uiutil.jump_title_suppressed(obj.name)
             rowText = None if skip else uiutil.jump_row_text_for(obj)
         except Exception:
             skip, rowText = False, None
@@ -417,125 +430,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
         if account is not None:
             for entry in db.get_open_temp_tabs(account["id"]):
-                if entry.get("type") == "list":
-                    # entry["custom_name"] wins over the list's own name
-                    # if the user renamed this tab last session.
-                    # Translators: Fallback tab label when a restored list tab has no name cached.
-                    listName = entry.get("custom_name") or entry.get("list_name", _("List"))
-                    tempTab = ListTabWindow(
-                        self._mainWindow.notebook, entry["list_uri"], listName, origin_key=entry.get("origin_key"),
-                    )
-                    allTabs.append(("list", entry["list_uri"], tempTab, listName, True))
-                elif entry.get("type") == "search_preview":
-                    if not entry.get("source_key"):
-                        # Entry from an older version without "source_key": drop it.
-                        db.remove_open_temp_tab(account["id"], "search_preview", entry.get("key"))
-                        continue
-                    # Translators: Fallback tab label when a restored search/feed preview tab has no name cached.
-                    name = entry.get("custom_name") or entry.get("name", _("Preview"))
-                    tempTab = FeedPreviewTabWindow(
-                        self._mainWindow.notebook, name, entry.get("kind", "feed"), entry.get("source_key"),
-                        filters=entry.get("filters"), feed_key=entry.get("key"), origin_key=entry.get("origin_key"),
-                    )
-                    allTabs.append(("search_preview", entry.get("key"), tempTab, name, True))
-                elif entry.get("type") == "user_list":
-                    kind = entry.get("list_kind")
-                    userListTab = None
-                    if kind in ("followers", "following", "known_followers", "muted", "blocked", "subscriptions"):
-                        did = entry.get("did")
-                        if did:
-                            # Translators: Fallback owner label when a restored followers/following tab has no name cached.
-                            ownerLabel = entry.get("owner_label", _("user"))
-                            userListTab = UserListTabWindow(
-                                self._mainWindow.notebook, kind, did, ownerLabel, origin_key=entry.get("origin_key"),
-                            )
-                    elif kind == "search":
-                        query = entry.get("query")
-                        if query:
-                            userListTab = UserListTabWindow(
-                                self._mainWindow.notebook, kind, query, origin_key=entry.get("origin_key"),
-                            )
-                    elif kind in ("likes", "reposts"):
-                        postUri = entry.get("post_uri")
-                        if postUri:
-                            ownerLabel = entry.get("owner_label")
-                            userListTab = UserListTabWindow(
-                                self._mainWindow.notebook, kind, postUri, ownerLabel, origin_key=entry.get("origin_key"),
-                            )
-                    if userListTab is None:
-                        db.remove_open_temp_tab(account["id"], "user_list", entry.get("key"))
-                        continue
-                    if entry.get("custom_name"):
-                        userListTab.TAB_NAME = entry["custom_name"]
-                    allTabs.append(("user_list", entry.get("key"), userListTab, userListTab.TAB_NAME, True))
-                elif entry.get("type") == "user_timeline":
-                    did = entry.get("did")
-                    if not did:
-                        db.remove_open_temp_tab(account["id"], "user_timeline", entry.get("key"))
-                        continue
-                    # Translators: Fallback owner label when a restored user-timeline tab has no name cached.
-                    ownerLabel = entry.get("owner_label", _("user"))
-                    timelineTab = UserTimelineTabWindow(
-                        self._mainWindow.notebook, did, ownerLabel, origin_key=entry.get("origin_key"),
-                    )
-                    if entry.get("custom_name"):
-                        timelineTab.TAB_NAME = entry["custom_name"]
-                    allTabs.append(("user_timeline", did, timelineTab, timelineTab.TAB_NAME, True))
-                elif entry.get("type") == "quotes":
-                    targetUri = entry.get("target_uri")
-                    cachedQuotes = db.get_user_list_cache(account["id"], f"quotes:{targetUri}") if targetUri else None
-                    if not targetUri or cachedQuotes is None:
-                        db.remove_open_temp_tab(account["id"], "quotes", entry.get("key"))
-                        continue
-                    quotesTab = QuotesTabWindow(
-                        self._mainWindow.notebook, targetUri, cachedQuotes, origin_key=entry.get("origin_key"),
-                    )
-                    if entry.get("custom_name"):
-                        quotesTab.TAB_NAME = entry["custom_name"]
-                    allTabs.append(("quotes", targetUri, quotesTab, quotesTab.TAB_NAME, True))
-                elif entry.get("type") == "thread":
-                    rootUri = entry.get("root_uri")
-                    cachedPosts = db.get_user_list_cache(account["id"], f"thread:{rootUri}") if rootUri else None
-                    if not rootUri or cachedPosts is None:
-                        # No cached copy to restore from (e.g. cache was
-                        # cleared, or this entry predates the cache
-                        # existing at all) -- drop it rather than
-                        # opening a genuinely empty thread tab.
-                        db.remove_open_temp_tab(account["id"], "thread", entry.get("key"))
-                        continue
-                    targetIndex = next(
-                        (i for i, p in enumerate(cachedPosts) if p.get("uri") == rootUri), 0
-                    )
-                    threadTab = ThreadTabWindow(
-                        self._mainWindow.notebook, rootUri, cachedPosts, targetIndex,
-                        origin_key=entry.get("origin_key"),
-                    )
-                    if entry.get("custom_name"):
-                        threadTab._customName = entry["custom_name"]
-                        threadTab.TAB_NAME = entry["custom_name"]
-                    allTabs.append(("thread", rootUri, threadTab, threadTab.TAB_NAME, True))
-                elif entry.get("type") == "conversation":
-                    if not chatSupported:
-                        continue
-                    convo = db.get_convo(account["id"], entry.get("convo_id") or entry.get("key"))
-                    if convo is None:
-                        # Conversation no longer in the local cache (e.g.
-                        # left/deleted since last session) -- drop the
-                        # stale entry instead of trying to reopen it
-                        # every time.
-                        db.remove_open_temp_tab(account["id"], "conversation", entry.get("key"))
-                        continue
-                    convoMembers = db.get_convo_members(account["id"], convo["convo_id"])
-                    label = entry.get("custom_name") or db.describe_convo_from_members(convo, convoMembers)
-                    convoTab = ConvoTabWindow(
-                        self._mainWindow.notebook, convo, account, convoMembers,
-                        origin_key=entry.get("origin_key"),
-                    )
-                    # ConvoTabWindow's own __init__ always computes
-                    # TAB_NAME from the convo record -- override it here
-                    # so a persisted rename sticks.
-                    convoTab.TAB_NAME = label
-                    allTabs.append(("conversation", convo["convo_id"], convoTab, label, True))
+                built = self._tempTab(entry, account, chatSupported)
+                if built is not None:
+                    allTabs.append(built)
 
         savedOrder = db.get_tab_order(account["id"]) if account is not None else []
         orderIndex = {(kind, key): i for i, (kind, key) in enumerate(savedOrder)}
@@ -545,6 +442,141 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             self._mainWindow.addTab(panel, label, select=(i == 0), removable=removable, play_sound=False)
 
         return account
+
+    def _tempTab(self, entry, account, chatSupported):
+        """(kind, key, panel, label, removable) for one saved temp tab entry, or None (a stale entry is dropped)."""
+        if entry.get("type") == "list":
+            # entry["custom_name"] wins over the list's own name
+            # if the user renamed this tab last session.
+            # Translators: Fallback tab label when a restored list tab has no name cached.
+            listName = entry.get("custom_name") or entry.get("list_name", _("List"))
+            tempTab = ListTabWindow(
+                self._mainWindow.notebook, entry["list_uri"], listName, origin_key=entry.get("origin_key"),
+            )
+            return ("list", entry["list_uri"], tempTab, listName, True)
+        elif entry.get("type") == "search_preview":
+            if not entry.get("source_key"):
+                # Entry from an older version without "source_key": drop it.
+                db.remove_open_temp_tab(account["id"], "search_preview", entry.get("key"))
+                return None
+            # Translators: Fallback tab label when a restored search/feed preview tab has no name cached.
+            name = entry.get("custom_name") or entry.get("name", _("Preview"))
+            tempTab = FeedPreviewTabWindow(
+                self._mainWindow.notebook, name, entry.get("kind", "feed"), entry.get("source_key"),
+                filters=entry.get("filters"), feed_key=entry.get("key"), origin_key=entry.get("origin_key"),
+            )
+            return ("search_preview", entry.get("key"), tempTab, name, True)
+        elif entry.get("type") == "user_list":
+            kind = entry.get("list_kind")
+            userListTab = None
+            if kind in ("followers", "following", "known_followers", "muted", "blocked", "subscriptions"):
+                did = entry.get("did")
+                if did:
+                    # Translators: Fallback owner label when a restored followers/following tab has no name cached.
+                    ownerLabel = entry.get("owner_label", _("user"))
+                    userListTab = UserListTabWindow(
+                        self._mainWindow.notebook, kind, did, ownerLabel, origin_key=entry.get("origin_key"),
+                    )
+            elif kind == "search":
+                query = entry.get("query")
+                if query:
+                    userListTab = UserListTabWindow(
+                        self._mainWindow.notebook, kind, query, origin_key=entry.get("origin_key"),
+                    )
+            elif kind in ("likes", "reposts"):
+                postUri = entry.get("post_uri")
+                if postUri:
+                    ownerLabel = entry.get("owner_label")
+                    userListTab = UserListTabWindow(
+                        self._mainWindow.notebook, kind, postUri, ownerLabel, origin_key=entry.get("origin_key"),
+                    )
+            if userListTab is None:
+                db.remove_open_temp_tab(account["id"], "user_list", entry.get("key"))
+                return None
+            if entry.get("custom_name"):
+                userListTab.TAB_NAME = entry["custom_name"]
+            return ("user_list", entry.get("key"), userListTab, userListTab.TAB_NAME, True)
+        elif entry.get("type") == "user_timeline":
+            did = entry.get("did")
+            if not did:
+                db.remove_open_temp_tab(account["id"], "user_timeline", entry.get("key"))
+                return None
+            # Translators: Fallback owner label when a restored user-timeline tab has no name cached.
+            ownerLabel = entry.get("owner_label", _("user"))
+            timelineTab = UserTimelineTabWindow(
+                self._mainWindow.notebook, did, ownerLabel, origin_key=entry.get("origin_key"),
+            )
+            if entry.get("custom_name"):
+                timelineTab.TAB_NAME = entry["custom_name"]
+            return ("user_timeline", did, timelineTab, timelineTab.TAB_NAME, True)
+        elif entry.get("type") == "quotes":
+            targetUri = entry.get("target_uri")
+            cachedQuotes = db.get_user_list_cache(account["id"], f"quotes:{targetUri}") if targetUri else None
+            if not targetUri or cachedQuotes is None:
+                db.remove_open_temp_tab(account["id"], "quotes", entry.get("key"))
+                return None
+            quotesTab = QuotesTabWindow(
+                self._mainWindow.notebook, targetUri, cachedQuotes, origin_key=entry.get("origin_key"),
+            )
+            if entry.get("custom_name"):
+                quotesTab.TAB_NAME = entry["custom_name"]
+            return ("quotes", targetUri, quotesTab, quotesTab.TAB_NAME, True)
+        elif entry.get("type") == "thread":
+            rootUri = entry.get("root_uri")
+            cachedPosts = db.get_user_list_cache(account["id"], f"thread:{rootUri}") if rootUri else None
+            if not rootUri or cachedPosts is None:
+                # No cached copy to restore from (e.g. cache was
+                # cleared, or this entry predates the cache
+                # existing at all) -- drop it rather than
+                # opening a genuinely empty thread tab.
+                db.remove_open_temp_tab(account["id"], "thread", entry.get("key"))
+                return None
+            targetIndex = next(
+                (i for i, p in enumerate(cachedPosts) if p.get("uri") == rootUri), 0
+            )
+            threadTab = ThreadTabWindow(
+                self._mainWindow.notebook, rootUri, cachedPosts, targetIndex,
+                origin_key=entry.get("origin_key"),
+            )
+            if entry.get("custom_name"):
+                threadTab._customName = entry["custom_name"]
+                threadTab.TAB_NAME = entry["custom_name"]
+            return ("thread", rootUri, threadTab, threadTab.TAB_NAME, True)
+        elif entry.get("type") == "conversation":
+            if not chatSupported:
+                return None
+            convo = db.get_convo(account["id"], entry.get("convo_id") or entry.get("key"))
+            if convo is None:
+                # Conversation no longer in the local cache (e.g.
+                # left/deleted since last session) -- drop the
+                # stale entry instead of trying to reopen it
+                # every time.
+                db.remove_open_temp_tab(account["id"], "conversation", entry.get("key"))
+                return None
+            convoMembers = db.get_convo_members(account["id"], convo["convo_id"])
+            label = entry.get("custom_name") or db.describe_convo_from_members(convo, convoMembers)
+            convoTab = ConvoTabWindow(
+                self._mainWindow.notebook, convo, account, convoMembers,
+                origin_key=entry.get("origin_key"),
+            )
+            # ConvoTabWindow's own __init__ always computes
+            # TAB_NAME from the convo record -- override it here
+            # so a persisted rename sticks.
+            convoTab.TAB_NAME = label
+            return ("conversation", convo["convo_id"], convoTab, label, True)
+        return None
+
+    def reopenTempTab(self, entry, position=None):
+        account = db.get_active_account()
+        if self._mainWindow is None or account is None:
+            return False
+        built = self._tempTab(entry, account, bool(account.get("chat_supported", 1)))
+        if built is None:
+            return False
+        _kind, _key, panel, label, removable = built
+        self._mainWindow.addTab(panel, label, select=True, removable=removable, position=position)
+        self._mainWindow._persistTabOrder()
+        return True
 
     def _onBgSyncTick(self, evt):
         if self._bgSyncRunning:
@@ -687,7 +719,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
     def script_openFeed(self, gesture):
         if self._mainWindow is not None:
-            self._mainWindow.Raise()
+            modal = next((w for w in wx.GetTopLevelWindows() if isinstance(w, wx.Dialog) and w.IsModal()), None)
+            (modal or self._mainWindow).Raise()
             return
 
         if db.get_active_account() is None:
@@ -1136,13 +1169,24 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         # Translators: Spoken by the "read unread counts" command. {} is a list such as "Home 3, Chat 1".
         return _("NVSky unread: {}").format(", ".join(parts))
 
+    def _homeUnread(self, accountId):
+        """Unread posts of the Home feed in use, counting only what the filter of the Home tab shows."""
+        feedKey = db.get_home_active_filter(accountId)
+        state = postFilter.clean(db.get_tab_profile({"kind": "permanent", "key": "home"}).get("filter"))
+        if not postFilter.active(state):
+            return db.get_unread_count(accountId, feedKey)
+        return sum(
+            1 for p in db.get_feed_page(accountId, feedKey)
+            if not p.get("is_read") and _label_visibility(p) != "hide" and postFilter.passes(p, state)
+        )
+
     def _trayCounts(self, account):
         accountId = account["id"]
         wanted = db.get_tray_categories()
         labels = tray.category_labels()
         counts = []
         if "home" in wanted:
-            counts.append(("home", db.get_unread_count(accountId, db.get_home_active_filter(accountId))))
+            counts.append(("home", self._homeUnread(accountId)))
         if "notifications" in wanted:
             counts.append(("notifications", db.get_unread_notification_count(accountId)))
         if "chat" in wanted and account.get("chat_supported", 1):

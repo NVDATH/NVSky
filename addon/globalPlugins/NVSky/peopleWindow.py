@@ -11,11 +11,13 @@ from . import db
 from . import client
 from . import uiutil
 from . import keymap
+from .feedWindow import TabProfileMixin
 from .userActions import UserActionMixin, UserListMixin
 
 
-class PeopleWindow(UserActionMixin, UserListMixin, wx.Panel):
+class PeopleWindow(TabProfileMixin, UserActionMixin, UserListMixin, wx.Panel):
     TAB_KEY = "people"
+    TEMPLATE_KIND = "user"
     KIND_KEYS = ["following", "followers", "muted", "blocked", "subscriptions"]
     KIND_LABELS = [
         # Translators: People tab list choice.
@@ -68,7 +70,7 @@ class PeopleWindow(UserActionMixin, UserListMixin, wx.Panel):
         self.kindRadio.Bind(wx.EVT_RADIOBOX, self.onKindChanged)
         self.userActionButton.Bind(wx.EVT_BUTTON, self.onUserAction)
         self.openTabButton.Bind(wx.EVT_BUTTON, lambda e: self._openInNewTab())
-        self.userList.Bind(wx.EVT_LIST_ITEM_ACTIVATED, self.onUserAction)
+        self.userList.Bind(wx.EVT_LIST_ITEM_ACTIVATED, self.onUserActivated)
         self.userList.Bind(wx.EVT_CONTEXT_MENU, self.onUserAction)
         self.Bind(wx.EVT_CHAR_HOOK, self.onUserListCharHook)
 

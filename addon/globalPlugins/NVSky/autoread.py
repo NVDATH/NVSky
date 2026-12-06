@@ -41,15 +41,16 @@ from speech.extensions import pre_speech, pre_speechCanceled as speechCanceled
 from . import client
 from . import db
 from . import soundpack
+from . import postFilter
+from . import tabSpecs
 from . import uiutil
 from .feedWindow import FeedListMixin
 from .postText import (
     _announce_now,
-    _embed_sound_event,
+    _author_label,
+    _embed_sound_events,
     _format_post_time,
     _label_visibility,
-    _visible_embed_text,
-    _visible_message_text,
 )
 from .notificationsWindow import _describe_notification
 
@@ -72,20 +73,11 @@ def _join(parts):
     return ", ".join(p for p in parts if p)
 
 
-def _row_sound(row):
+def _row_sounds(row):
     # Same rule as FeedListMixin.onItemFocused.
     if _label_visibility(row) == "warn":
-        return "content_warning"
-    return _embed_sound_event(row.get("embed_json"))
-
-
-def _row_text(row, kind, mode):
-    # FeedListMixin helpers never use self.
-    author = FeedListMixin._authorLabel(None, row, mode)
-    when = _format_post_time(row.get("indexed_at"))
-    if kind == "notification":
-        return _join([author, _describe_notification(row), when])
-    return _join([_visible_embed_text(row), author, _visible_message_text(row), when])
+        return ["content_warning"]
+    return _embed_sound_events(row.get("embed_json"))
 
 
 def _resume_index(rows, positionUri):
@@ -115,11 +107,10 @@ class _Source:
     def __init__(self, label, kind):
         self.label = label
         self._kind = kind
-        self._mode = FeedListMixin._currentAuthorMode(None)
         self._cursor = 0
 
     def text(self, row):
-        return _row_text(row, self._kind, self._mode)
+        return _join(self.cells(row))
 
     def first_row(self):
         if not self.tracks:
@@ -158,6 +149,9 @@ class PanelSource(_Source):
     def rows(self):
         return self._panel._posts  # live: the panel replaces this list on reload
 
+    def cells(self, row):
+        return self._panel._rowCells(row)
+
     def _focusKey(self):
         return self._panel._focusStateKey()
 
@@ -193,19 +187,28 @@ class PanelSource(_Source):
 class CacheSource(_Source):
     """The last active tab read straight from the database (main window closed)."""
 
-    def __init__(self, account, label, feedKey, kind):
+    def __init__(self, account, label, feedKey, kind, identity):
         super().__init__(label, kind)
         self._accountId = account["id"]
         self._feedKey = feedKey
         self.tracks = feedKey not in ("saved", "likes")
+        profile = db.get_tab_profile(identity)
+        self._template = tabSpecs.effective_template(profile, "notification" if kind == "notification" else "post")
         if kind == "notification":
             rows = db.get_notification_page(self._accountId)
         else:
-            rows = [p for p in db.get_feed_page(self._accountId, feedKey) if _label_visibility(p) != "hide"]
+            state = postFilter.clean(profile.get("filter"))
+            rows = [
+                p for p in db.get_feed_page(self._accountId, feedKey)
+                if _label_visibility(p) != "hide" and postFilter.passes(p, state)
+            ]
         self._rows = FeedListMixin._applySortOrder(None, rows)
 
     def rows(self):
         return self._rows
+
+    def cells(self, row):
+        return tabSpecs.row_cells(row, self._template, "notification" if self._kind == "notification" else "post")
 
     def _focusKey(self):
         return f"lastFocus:{self._feedKey}:{self._accountId}"
@@ -242,9 +245,8 @@ def _panel_supported(panel):
     return True
 
 
-def _resolve_cached_tab(account):
-    """(label, feed key, kind) of the last active tab, or None if it can't be read from the database."""
-    accountId = account["id"]
+def _last_tab_identity(accountId):
+    """{"kind", "key"} of the last active tab (Home when none is saved)."""
     identity = {"kind": "permanent", "key": "home"}
     raw = db.get_ui_state(f"last_active_tab:{accountId}")
     if raw:
@@ -253,6 +255,13 @@ def _resolve_cached_tab(account):
             identity = loaded if isinstance(loaded, dict) else {"kind": "permanent", "key": raw}
         except (ValueError, TypeError):
             identity = {"kind": "permanent", "key": raw}
+    return identity
+
+
+def _resolve_cached_tab(account):
+    """(label, feed key, kind) of the last active tab, or None if it can't be read from the database."""
+    accountId = account["id"]
+    identity = _last_tab_identity(accountId)
     kind, key = identity.get("kind"), identity.get("key")
     if kind == "permanent":
         if key == "home":
@@ -308,7 +317,7 @@ def build_source():
         # Translators: Announced when auto read is started with the main window closed and the last tab can't be read from the saved data.
         return None, _("Auto read can't read your last tab while the main window is closed.")
     label, feedKey, kind = resolved
-    return CacheSource(account, label, feedKey, kind), None
+    return CacheSource(account, label, feedKey, kind, _last_tab_identity(account["id"])), None
 
 
 class AutoReader:
@@ -472,8 +481,7 @@ class AutoReader:
             self._rowDone()
             return
         self._current = (text, self._rowDone)
-        sound = _row_sound(row)
-        if sound:
+        for sound in _row_sounds(row):
             soundpack.play_debounced(sound)  # plays to the end first, so it lands before the speech
         try:
             ownSpeech = source.show_row(row)

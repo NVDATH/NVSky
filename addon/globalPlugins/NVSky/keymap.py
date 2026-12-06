@@ -26,12 +26,14 @@ _DEFS = [
     ("new_item", "ctrl+n", "window", ("window",), _EDIT),
     ("settings", "ctrl+p", "window", ("window",), _EDIT),
     ("remove_tab", "ctrl+w", "window", ("window",), _EDIT),
-    ("rename_tab", "ctrl+f2", "window", ("window",), _EDIT),
+    ("edit_tab", "ctrl+f2", "window", ("window",), _EDIT),
     ("move_tab_left", "ctrl+shift+pageup", "window", ("window",), _EDIT),
     ("move_tab_right", "ctrl+shift+pagedown", "window", ("window",), _EDIT),
     ("next_account", "", "window", ("window",), _EDIT),
     ("previous_account", "", "window", ("window",), _EDIT),
     ("close_window", "escape", "window", ("window",), _EDIT),
+    ("reopen_tab", "ctrl+shift+t", "window", ("window",), _EDIT),
+    ("accounts_menu", "alt+w", "window", ("window",), _EDIT),
     ("select_tab", "ctrl", "window", ("window",), _FIXED_DIGITS),
 
     ("load_older", "shift+f5", "tab", ("tab",), _EDIT),
@@ -55,6 +57,7 @@ _DEFS = [
     ("next_unread_message", "space", "chat", ("chat",), _EDIT),
     ("jump_to_replied", "left", "chat", ("chat",), _EDIT),
     ("jump_to_reply", "right", "chat", ("chat",), _EDIT),
+    ("chat_load_older", "ctrl+shift+f5", "chat", ("chat",), _EDIT),
     ("send", "ctrl+return", "chat", ("chat", "compose"), _EDIT),
     ("nth_message", "alt", "chat", ("chat",), _FIXED_DIGITS),
 
@@ -62,16 +65,21 @@ _DEFS = [
 
     ("select_page", "ctrl", "dialog", ("dialog",), _FIXED_DIGITS),
 
-    ("post_reply", "", "post", ("tab",), _EDIT),
-    ("post_reply_all", "", "post", ("tab",), _EDIT),
-    ("post_quote", "", "post", ("tab",), _EDIT),
-    ("post_repost", "", "post", ("tab",), _EDIT),
-    ("post_like", "", "post", ("tab",), _EDIT),
-    ("post_save", "", "post", ("tab",), _EDIT),
+    ("post_reply", "ctrl+r", "post", ("tab",), _EDIT),
+    ("post_reply_all", "ctrl+shift+r", "post", ("tab",), _EDIT),
+    ("post_quote", "ctrl+q", "post", ("tab",), _EDIT),
+    ("post_repost", "ctrl+t", "post", ("tab",), _EDIT),
+    ("post_like", "ctrl+l", "post", ("tab",), _EDIT),
+    ("post_save", "ctrl+b", "post", ("tab",), _EDIT),
     ("post_mark_read", "", "post", ("tab",), _EDIT),
     ("post_mark_unread", "", "post", ("tab",), _EDIT),
+    ("post_mark_all_read", "ctrl+shift+a", "post", ("tab",), _EDIT),
     ("post_copy_text", "", "post", ("tab",), _EDIT),
     ("post_copy_link", "", "post", ("tab",), _EDIT),
+    ("post_open_web", "ctrl+o", "post", ("tab",), _EDIT),
+    ("post_open_links", "ctrl+e", "post", ("tab",), _EDIT),
+    ("post_hashtags", "ctrl+h", "post", ("tab",), _EDIT),
+    ("post_download", "ctrl+d", "post", ("tab",), _EDIT),
     ("post_view_thread", "", "post", ("tab",), _EDIT),
     ("post_view_likes", "", "post", ("tab",), _EDIT),
     ("post_view_reposts", "", "post", ("tab",), _EDIT),
@@ -103,6 +111,7 @@ _DEFS = [
     ("message_react", "", "message", ("chat",), _EDIT),
     ("message_copy", "", "message", ("chat",), _EDIT),
     ("message_show", "", "message", ("chat",), _EDIT),
+    ("message_open_shared", "", "message", ("chat",), _EDIT),
     ("message_delete", "", "message", ("chat",), _EDIT),
 ]
 _BY_ID = {d[0]: d for d in _DEFS}
@@ -293,6 +302,14 @@ def effective():
     return dict(_bindings)
 
 
+def is_user_action(action_id):
+    return action_id in _BY_ID and _BY_ID[action_id][2] == "user"
+
+
+def is_post_or_user_action(action_id):
+    return action_id in _BY_ID and _BY_ID[action_id][2] in ("post", "user")
+
+
 def save(bindings):
     """Stores only what differs from the defaults (fixed rows are never stored)."""
     overrides = {
@@ -396,7 +413,7 @@ def label(action_id):
             # Translators: Keymap action name.
             "remove_tab": _("Remove current tab"),
             # Translators: Keymap action name.
-            "rename_tab": _("Rename current tab"),
+            "edit_tab": _("Edit this tab"),
             # Translators: Keymap action name.
             "move_tab_left": _("Move tab left"),
             # Translators: Keymap action name.
@@ -407,6 +424,12 @@ def label(action_id):
             "previous_account": _("Switch to the previous account"),
             # Translators: Keymap action name.
             "close_window": _("Close the main window"),
+            # Translators: Keymap action name.
+            "reopen_tab": _("Reopen the tab you removed last"),
+            # Translators: Keymap action name.
+            "accounts_menu": _("Show the accounts menu"),
+            # Translators: Keymap action name.
+            "chat_load_older": _("Load older messages of the conversation"),
             # Translators: Keymap action name.
             "select_tab": _("Go to tab number"),
             # Translators: Keymap action name.
@@ -474,6 +497,16 @@ def label(action_id):
             # Translators: Keymap action name.
             "post_mark_unread": _("Mark the post as unread"),
             # Translators: Keymap action name.
+            "post_mark_all_read": _("Mark every post in the tab as read"),
+            # Translators: Keymap action name.
+            "post_open_web": _("Open the post on bsky.app"),
+            # Translators: Keymap action name.
+            "post_open_links": _("Open a link of the post"),
+            # Translators: Keymap action name.
+            "post_hashtags": _("Search a hashtag of the post"),
+            # Translators: Keymap action name.
+            "post_download": _("Download the media of the post"),
+            # Translators: Keymap action name.
             "post_copy_text": _("Copy the post text"),
             # Translators: Keymap action name.
             "post_copy_link": _("Copy the link to the post"),
@@ -535,6 +568,8 @@ def label(action_id):
             "message_copy": _("Copy the message text"),
             # Translators: Keymap action name.
             "message_show": _("Show the full message"),
+            # Translators: Keymap action name.
+            "message_open_shared": _("Open the shared post on bsky.app"),
             # Translators: Keymap action name.
             "message_delete": _("Delete the message for me"),
         }

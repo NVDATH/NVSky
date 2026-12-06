@@ -18,7 +18,7 @@ from .feedWindow import FeedListMixin
 from .itemActions import ItemActionMixin
 from .userActions import UserActionMixin, UserListMixin
 from .embedView import EmbedViewMixin
-from .postText import _search_feed_key, _announce_now
+from .postText import _search_feed_key, _search_filters, _announce_now
 from .feedTabs import FeedPreviewTabWindow, UserListTabWindow
 
 
@@ -181,6 +181,22 @@ class ExploreWindow(FeedListMixin, ItemActionMixin, UserActionMixin, UserListMix
         self.advUntilText = self._addAdvField(self.advPanel, advSizer, _("&Until (YYYY-MM-DD):"))
         # Translators: Label for the advanced-search "language" field.
         self.advLangText = self._addAdvField(self.advPanel, advSizer, _("&Language:"))
+        # Translators: Label for the advanced-search "mentioning" field.
+        self.advMentionsText = self._addAdvField(self.advPanel, advSizer, _("&Mentioning (handle):"))
+        # Translators: Label for the advanced-search "link domain" field.
+        self.advDomainText = self._addAdvField(self.advPanel, advSizer, _("Link &domain:"))
+        # Translators: Label for the advanced-search "exact link" field.
+        self.advLinkText = self._addAdvField(self.advPanel, advSizer, _("Exact lin&k:"))
+        # Translators: Label for the advanced-search "hashtags" field.
+        self.advTagText = self._addAdvField(self.advPanel, advSizer, _("Hashta&gs (without #):"))
+        sortRow = wx.BoxSizer(wx.HORIZONTAL)
+        # Translators: Label for the advanced-search "sort order" choice.
+        sortRow.Add(wx.StaticText(self.advPanel, label=_("Sort &order:")), flag=wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, border=5)
+        # Translators: Advanced-search sort order choices: newest first, or the most popular first.
+        self.advSortChoice = wx.Choice(self.advPanel, choices=[_("Latest"), _("Top")])
+        self.advSortChoice.SetSelection(0)
+        sortRow.Add(self.advSortChoice)
+        advSizer.Add(sortRow, flag=wx.EXPAND | wx.BOTTOM, border=5)
         self.advPanel.SetSizer(advSizer)
         sizer.Add(self.advPanel, flag=wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, border=10)
         self._setAdvExpanded(False, layout=False)
@@ -330,8 +346,7 @@ class ExploreWindow(FeedListMixin, ItemActionMixin, UserActionMixin, UserListMix
             return None
         return client.sync_search_page(
             atprotoClient, self._account["id"], self._feedKey, self._sourceQuery, cursor=cursor, limit=limit,
-            author=self._filters.get("author"), since=self._filters.get("since"),
-            until=self._filters.get("until"), lang=self._filters.get("lang"),
+            filters=self._filters,
         )
 
     def _markItemRead(self, post):
@@ -462,12 +477,13 @@ class ExploreWindow(FeedListMixin, ItemActionMixin, UserActionMixin, UserListMix
 
         if resultType == "posts":
             self._sourceQuery = query
-            self._filters = {
-                "author": self.advFromText.GetValue().strip() or None,
-                "since": self.advSinceText.GetValue().strip() or None,
-                "until": self.advUntilText.GetValue().strip() or None,
-                "lang": self.advLangText.GetValue().strip() or None,
-            }
+            self._filters = _search_filters({
+                "author": self.advFromText.GetValue(), "since": self.advSinceText.GetValue(),
+                "until": self.advUntilText.GetValue(), "lang": self.advLangText.GetValue(),
+                "mentions": self.advMentionsText.GetValue(), "domain": self.advDomainText.GetValue(),
+                "url": self.advLinkText.GetValue(), "tag": self.advTagText.GetValue(),
+                "sort": "top" if self.advSortChoice.GetSelection() == 1 else "",
+            })
             self._feedKey = _search_feed_key(query, self._filters)
             # Must go through the sync path; _loadFromCache alone shows only stale cache.
             super().onCheckForUpdates(None)

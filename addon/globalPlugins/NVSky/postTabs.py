@@ -19,7 +19,7 @@ from .postText import (
     _message_text,
     _format_post_time,
     _announce_now,
-    _embed_sound_event,
+    _embed_sound_events,
     _post_web_url,
     _compose_copy_text,
     _show_full_post,
@@ -227,8 +227,7 @@ class PostBrowserTabWindow(RemovableTabMixin, UserActionMixin, EmbedViewMixin, w
             return
         index = evt.GetIndex()
         if 0 <= index < len(self._posts):
-            embedEvent = _embed_sound_event(self._posts[index].get("embed_json"))
-            if embedEvent:
+            for embedEvent in _embed_sound_events(self._posts[index].get("embed_json")):
                 soundpack.play_debounced(embedEvent)
         evt.Skip()
 

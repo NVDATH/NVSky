@@ -15,11 +15,12 @@ from . import db
 from . import client
 from . import uiutil
 from . import keymap
-from .feedWindow import RemovableTabMixin, FeedListMixin
+from .feedWindow import RemovableTabMixin, TabProfileMixin, FeedListMixin
 from .userActions import UserActionMixin, UserListMixin
 from .itemActions import ItemActionMixin
 from .embedView import EmbedViewMixin
-from .postText import _search_feed_key
+from . import tabSpecs
+from .postText import _search_feed_key, _search_filters, SEARCH_FILTER_KEYS
 
 
 class ProfileDialog(UserActionMixin, uiutil.EscapeCloseDialog):
@@ -75,7 +76,7 @@ class ProfileDialog(UserActionMixin, uiutil.EscapeCloseDialog):
         self.Destroy()
 
 
-class UserListTabWindow(RemovableTabMixin, UserActionMixin, UserListMixin, wx.Panel):
+class UserListTabWindow(RemovableTabMixin, TabProfileMixin, UserActionMixin, UserListMixin, wx.Panel):
     """
     Browsable user-list tab. Kinds: followers, following, known_followers,
     likes, reposts (fixed to a did/post uri) and search (a people-search
@@ -103,6 +104,7 @@ class UserListTabWindow(RemovableTabMixin, UserActionMixin, UserListMixin, wx.Pa
         # Translators: Noun used in status/loading text, e.g. "Loading activity subscriptions, please wait...".
         "subscriptions": _("activity subscriptions"),
     }
+    TEMPLATE_KIND = "user"
     _OWN_LIST_NAMES = {
         # Translators: Tab name for the account's own muted-users list.
         "muted": _("Muted users"),
@@ -167,7 +169,7 @@ class UserListTabWindow(RemovableTabMixin, UserActionMixin, UserListMixin, wx.Pa
         self.SetSizer(sizer)
 
         self.userActionButton.Bind(wx.EVT_BUTTON, self.onUserAction)
-        self.userList.Bind(wx.EVT_LIST_ITEM_ACTIVATED, self.onUserAction)
+        self.userList.Bind(wx.EVT_LIST_ITEM_ACTIVATED, self.onUserActivated)
         self.userList.Bind(wx.EVT_CONTEXT_MENU, self.onUserAction)
         self.Bind(wx.EVT_CHAR_HOOK, self.onUserListCharHook)
 
@@ -369,11 +371,13 @@ class UserTimelineTabWindow(RemovableTabMixin, FeedListMixin, ItemActionMixin, U
         pinned = [p for p in posts if p.get("_pinned")]
         return pinned + super()._applySortOrder([p for p in posts if not p.get("_pinned")])
 
-    def _rowCells(self, post, mode):
-        cells = super()._rowCells(post, mode)
+    def _rowCells(self, post):
+        cells = super()._rowCells(post)
         if post.get("_pinned"):
-            # Translators: Prefix on a user's pinned post in their timeline tab. {} is the post text.
-            cells[2] = _("Pinned: {}").format(cells[2])
+            column = tabSpecs.text_column(self._rowTemplate())
+            if column < len(cells):
+                # Translators: Prefix on a user's pinned post in their timeline tab. {} is the post text.
+                cells[column] = _("Pinned: {}").format(cells[column])
         return cells
 
     def _doClearCache(self):
@@ -490,12 +494,69 @@ class FeedPreviewTabWindow(RemovableTabMixin, FeedListMixin, ItemActionMixin, Us
             return client.sync_feed_generator_page(atprotoClient, self._account["id"], self._sourceKey, cursor=cursor, limit=limit)
         return client.sync_search_page(
             atprotoClient, self._account["id"], self._feedKey, self._sourceKey, cursor=cursor, limit=limit,
-            author=self._filters.get("author"), since=self._filters.get("since"),
-            until=self._filters.get("until"), lang=self._filters.get("lang"),
+            filters=self._filters,
         )
 
     def _markItemRead(self, post):
         db.mark_post_read(post["uri"])
+
+    def searchParams(self):
+        if self._kind != "search":
+            return None
+        filters = self._filters or {}
+        return {
+            "query": self._sourceKey or "", **{key: filters.get(key) or "" for key in SEARCH_FILTER_KEYS},
+        }
+
+    def applyTabEdit(self, profile):
+        moved = False
+        if profile.get("search") is not None and self._kind == "search":
+            moved = self._retarget(profile["search"])
+        super().applyTabEdit(profile)
+        if moved:
+            self.onCheckForUpdates(None)
+
+    def _retarget(self, search):
+        """Points this tab at another search: the saved entry, key and rows follow. False when nothing changed."""
+        query = (search.get("query") or "").strip()
+        filters = _search_filters(search)
+        newKey = _search_feed_key(query, filters)
+        if not query or newKey == self._feedKey or self._account is None:
+            return False
+        mainWindow = self.GetTopLevelParent()
+        for panel in mainWindow.getOpenTabs():
+            if panel is not self and mainWindow._getTabIdentity(panel) == {"kind": "search_preview", "key": newKey}:
+                # Translators: Announced when a search tab can't take new search settings because another tab already shows that search.
+                nvdaUi.message(_("Another tab already shows this search."))
+                return False
+        accountId = self._account["id"]
+        oldKey = self._feedKey
+        entry = next(
+            (e for e in db.get_open_temp_tabs(accountId) if e.get("type") == "search_preview" and e.get("key") == oldKey),
+            None,
+        )
+        # Translators: Tab title for a Posts search opened in its own tab. {} is the search query.
+        oldName = _("Search: {}").format(self._sourceKey)
+        renamed = entry is not None and not entry.get("custom_name") and self.TAB_NAME == oldName
+        if renamed:
+            # Translators: Tab title for a Posts search opened in its own tab. {} is the search query.
+            self.TAB_NAME = _("Search: {}").format(query)
+        if entry is not None:
+            db.remove_open_temp_tab(accountId, "search_preview", oldKey)
+            entry = dict(entry)
+            entry.update({"key": newKey, "source_key": query, "filters": filters})
+            if renamed:
+                entry["name"] = self.TAB_NAME
+            db.add_open_temp_tab(accountId, entry)
+        self._sourceKey = query
+        self._filters = filters
+        self._feedKey = newKey
+        self.TAB_TEMP_KEY = newKey
+        self._posts = []
+        self._olderCursor = None
+        self._updateTitle()
+        mainWindow._persistTabOrder()
+        return True
 
     def _addFeedFromPreview(self):
         self.addFeedButton.Disable()

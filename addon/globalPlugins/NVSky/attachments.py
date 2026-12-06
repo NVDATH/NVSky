@@ -14,6 +14,8 @@ with the file path as the parameter.
 
 import ctypes
 import os
+import re
+import shutil
 import tempfile
 import time
 import urllib.parse
@@ -21,6 +23,8 @@ import urllib.request
 
 import wx
 from logHandler import log
+
+from . import db
 
 BEMYEYES_AUMID = "BeMyEyes.BeMyEyes_7yeb8xxw19svt!App"
 
@@ -154,6 +158,102 @@ def download_video_playlist_to_temp(url: str) -> str:
 
 def open_with_default_app(file_path: str):
     os.startfile(file_path)
+
+
+def default_download_folder() -> str:
+    return os.path.join(os.path.expanduser("~"), "Downloads")
+
+
+def download_folder() -> str:
+    return db.get_download_folder() or default_download_folder()
+
+
+def _safe_name(text, limit=80):
+    text = re.sub(r'[\\/:*?"<>|\r\n\t]+', " ", text or "")
+    text = " ".join(text.split()).strip(" .")
+    return text[:limit].rstrip(" .") or "NVSky"
+
+
+def readable_name(post: dict) -> str:
+    """File name base for the media of a post: author and the start of its text."""
+    return _safe_name(f"{post.get('handle') or post.get('author_did') or ''} {post.get('text') or ''}")
+
+
+def _unique_path(folder, base, ext):
+    path = os.path.join(folder, base + ext)
+    number = 2
+    while os.path.exists(path):
+        path = os.path.join(folder, f"{base} ({number}){ext}")
+        number += 1
+    return path
+
+
+def save_to_download_folder(temp_path: str, base_name: str) -> str:
+    """Copies a downloaded temp file into the download folder under a readable name; returns the new path."""
+    folder = download_folder()
+    os.makedirs(folder, exist_ok=True)
+    destination = _unique_path(folder, _safe_name(base_name), os.path.splitext(temp_path)[1])
+    shutil.copy2(temp_path, destination)
+    return destination
+
+
+def _fetch_bytes(url: str) -> bytes:
+    request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        return response.read()
+
+
+def download_video_to_folder(playlist_url: str, base_name: str) -> str:
+    """
+    Downloads an HLS video (the best variant) as one file in the download folder: the segments are
+    joined one after the other (.mp4 when the stream has an init segment, else .ts). Returns its path.
+    """
+    if urllib.parse.urlparse(playlist_url).scheme.lower() not in ("http", "https"):
+        # Translators: Shown when a download address isn't http or https.
+        raise OSError(_("Only http and https addresses can be downloaded."))
+    playlist = playlist_url
+    lines = _fetch_bytes(playlist).decode("utf-8", errors="replace").splitlines()
+    lines = [line.strip() for line in lines]
+    if any(line.startswith("#EXT-X-STREAM-INF") for line in lines):
+        best, bestBandwidth = None, -1
+        for index, line in enumerate(lines):
+            if line.startswith("#EXT-X-STREAM-INF") and index + 1 < len(lines):
+                found = re.search(r"BANDWIDTH=(\d+)", line)
+                bandwidth = int(found.group(1)) if found else 0
+                target = lines[index + 1]
+                if target and not target.startswith("#") and bandwidth > bestBandwidth:
+                    best, bestBandwidth = target, bandwidth
+        if best is None:
+            # Translators: Shown when a video's playlist lists nothing to download.
+            raise OSError(_("The video has nothing to download."))
+        playlist = urllib.parse.urljoin(playlist, best)
+        lines = [line.strip() for line in _fetch_bytes(playlist).decode("utf-8", errors="replace").splitlines()]
+    segments = [urllib.parse.urljoin(playlist, line) for line in lines if line and not line.startswith("#")]
+    initSegment = None
+    for line in lines:
+        found = re.match(r'#EXT-X-MAP:.*URI="([^"]+)"', line)
+        if found:
+            initSegment = urllib.parse.urljoin(playlist, found.group(1))
+            break
+    if not segments:
+        # Translators: Shown when a video's playlist lists nothing to download.
+        raise OSError(_("The video has nothing to download."))
+    folder = download_folder()
+    os.makedirs(folder, exist_ok=True)
+    destination = _unique_path(folder, _safe_name(base_name), ".mp4" if initSegment else ".ts")
+    try:
+        with open(destination, "wb") as output:
+            if initSegment:
+                output.write(_fetch_bytes(initSegment))
+            for segment in segments:
+                output.write(_fetch_bytes(segment))
+    except Exception:
+        try:
+            os.remove(destination)
+        except OSError:
+            pass
+        raise
+    return destination
 
 
 def copy_image_to_clipboard(file_path: str) -> bool:

@@ -573,22 +573,20 @@ def sync_feed_generator_page(client, account_id: int, feed_uri: str, cursor: str
 
 
 def sync_search_page(
-    client, account_id: int, feed_key: str, query: str, cursor: str = None, limit: int = 25,
-    author: str = None, since: str = None, until: str = None, lang: str = None,
+    client, account_id: int, feed_key: str, query: str, cursor: str = None, limit: int = 25, filters: dict = None,
 ) -> str:
     """Search results cached like any other feed under a synthetic
     feed_key (see postText._search_feed_key) -- gives real
     "fetch older" pagination for a pinned search tab instead of a
     one-shot 25 that got replaced on every refresh."""
-    params = {"q": query, "sort": "latest", "cursor": cursor, "limit": limit}
-    if author:
-        params["author"] = author
-    if since:
-        params["since"] = since
-    if until:
-        params["until"] = until
-    if lang:
-        params["lang"] = [lang]
+    filters = filters or {}
+    params = {"q": query, "sort": "top" if filters.get("sort") == "top" else "latest", "cursor": cursor, "limit": limit}
+    for key in ("author", "since", "until", "lang", "mentions", "domain", "url"):
+        if filters.get(key):
+            params[key] = filters[key]
+    tags = [t.lstrip("#") for t in re.split(r"[\s,]+", filters.get("tag") or "") if t.lstrip("#")]
+    if tags:
+        params["tag"] = tags
     resp = client.app.bsky.feed.search_posts(params=params)
     for post in resp.posts:
         try:
@@ -1977,6 +1975,35 @@ def create_list(client, name: str, description: str, purpose: str) -> dict:
         "purpose": purpose,
         "createdAt": client.get_current_time_iso(),
     })
+    return {"uri": resp.uri, "cid": resp.cid}
+
+
+def update_list(client, list_uri: str, name: str, description: str) -> dict:
+    """
+    Renames a list you own and sets its description. The record is read and written back whole
+    (putRecord replaces it), so its purpose, avatar and other fields stay as they were.
+    """
+    parts = _parse_at_uri(list_uri)
+    response = client.com.atproto.repo._client.invoke_query(
+        "com.atproto.repo.getRecord",
+        params=models.ComAtprotoRepoGetRecord.Params(
+            repo=parts["repo"], collection="app.bsky.graph.list", rkey=parts["rkey"]
+        ),
+        output_encoding="application/json",
+    )
+    content = response.content if isinstance(response.content, dict) else {}
+    record = dict(content.get("value") or {})
+    if not record:
+        # Translators: Shown when a list's record can't be read before it is edited.
+        raise RuntimeError(_("The list could not be read."))
+    record["$type"] = "app.bsky.graph.list"
+    record["name"] = name
+    if description:
+        record["description"] = description
+    else:
+        record.pop("description", None)
+    record.pop("descriptionFacets", None)  # its offsets belong to the old description
+    resp = _put_record(client, parts["repo"], "app.bsky.graph.list", record, parts["rkey"])
     return {"uri": resp.uri, "cid": resp.cid}
 
 

@@ -24,6 +24,8 @@ from . import client
 from . import uiutil
 from . import timeutils
 from . import soundpack
+from . import keymap
+from . import attachments
 from .settingsKeymap import KeymapPanel
 from .settingsPrefs import Task as _Task, ContentLabelsController, NotificationPrefsController
 
@@ -316,20 +318,32 @@ class AccountsPanel(wx.Panel):
             self._onAccountChanged()
 
 
-ENTER_ACTION_CHOICES = [
-    # Translators: Enter-key action choice.
-    ("view_thread", _("View thread")),
-    # Translators: Enter-key action choice.
-    ("reply", _("Reply")),
-    # Translators: Enter-key action choice.
-    ("quote", _("Quote post")),
-    # Translators: Enter-key action choice.
-    ("repost", _("Repost / Undo repost")),
-    # Translators: Enter-key action choice.
-    ("like", _("Like / Unlike")),
-    # Translators: Enter-key action choice.
-    ("mark_read", _("Toggle read/unread")),
+def _enter_action_choices():
+    """(id, label) for the Enter key: the tab's own actions, then every post and user action of the keymap."""
+    first = ["post_view_thread"]
+    choices = [
+        # Translators: Enter-key action choice.
+        ("toggle_read", _("Toggle read/unread")),
+        # Translators: Enter-key action choice.
+        ("menu_post", _("Open the Post action menu")),
+        # Translators: Enter-key action choice.
+        ("menu_user", _("Open the User action menu")),
+    ]
+    rest = [a for a in keymap.actions() if keymap.is_post_or_user_action(a) and a not in first]
+    return [(a, keymap.label(a)) for a in first] + choices + [(a, keymap.label(a)) for a in rest]
+
+
+ENTER_ACTION_CHOICES = _enter_action_choices()
+
+QUOTE_TARGET_CHOICES = [
+    # Translators: Choice for which post an action on a quote post applies to: ask each time.
+    ("ask", _("Ask every time")),
+    # Translators: Choice for which post an action on a quote post applies to: the post that is shown.
+    ("post", _("The post shown")),
+    # Translators: Choice for which post an action on a quote post applies to: the post it quotes.
+    ("quoted", _("The quoted post")),
 ]
+
 
 BG_SYNC_CATEGORY_LABELS = [
     # Translators: Background sync category label (Home feed).
@@ -425,12 +439,38 @@ class GeneralPanel(wx.Panel):
         sizer.Add(enterLabel, flag=wx.LEFT | wx.TOP, border=10)
 
         self.enterActionChoice = wx.Choice(self, choices=[label for _key, label in ENTER_ACTION_CHOICES])
-        currentEnterAction = db.get_ui_state("enter_action") or "view_thread"
+        currentEnterAction = db.get_ui_state("enter_action") or "post_view_thread"
         selectedIndex = next(
             (i for i, (key, _label) in enumerate(ENTER_ACTION_CHOICES) if key == currentEnterAction), 0
         )
         self.enterActionChoice.SetSelection(selectedIndex)
         sizer.Add(self.enterActionChoice, flag=wx.LEFT | wx.TOP, border=10)
+
+        # Translators: Label of the choice for which post an action on a quote post applies to, in Settings > General.
+        quoteLabel = wx.StaticText(self, label=_("Quote post &actions apply to:"))
+        sizer.Add(quoteLabel, flag=wx.LEFT | wx.TOP, border=10)
+        self.quoteTargetChoice = wx.Choice(self, choices=[label for _key, label in QUOTE_TARGET_CHOICES])
+        self.quoteTargetChoice.SetSelection(
+            next((i for i, (key, _label) in enumerate(QUOTE_TARGET_CHOICES) if key == db.get_quote_target()), 0)
+        )
+        sizer.Add(self.quoteTargetChoice, flag=wx.LEFT | wx.TOP, border=10)
+
+        # Translators: Label of the posts-per-request field in Settings > General.
+        pageSizeLabel = wx.StaticText(self, label=_("Posts per re&quest (10 to 100):"))
+        sizer.Add(pageSizeLabel, flag=wx.LEFT | wx.TOP, border=10)
+        self.pageSizeSpin = wx.SpinCtrl(self, min=10, max=100, initial=db.get_page_size(), name="Posts per request")
+        sizer.Add(self.pageSizeSpin, flag=wx.LEFT | wx.TOP, border=10)
+
+        # Translators: Label of the download folder field in Settings > General.
+        folderLabel = wx.StaticText(self, label=_("Download &folder:"))
+        sizer.Add(folderLabel, flag=wx.LEFT | wx.TOP, border=10)
+        folderRow = wx.BoxSizer(wx.HORIZONTAL)
+        self.downloadFolderText = wx.TextCtrl(self, value=attachments.download_folder())
+        # Translators: Button that picks the download folder in Settings > General.
+        self.browseFolderButton = wx.Button(self, label=_("&Browse..."))
+        folderRow.Add(self.downloadFolderText, proportion=1, flag=wx.RIGHT, border=5)
+        folderRow.Add(self.browseFolderButton)
+        sizer.Add(folderRow, flag=wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, border=10)
 
         # Translators: Label of the auto read delay field in Settings > General.
         autoReadLabel = wx.StaticText(self, label=_("Auto read &delay between rows (seconds, 1 to 10):"))
@@ -552,13 +592,19 @@ class GeneralPanel(wx.Panel):
         self.SetSizer(sizer)
 
         self.clearCacheButton.Bind(wx.EVT_BUTTON, self.onClearCache)
+        self.browseFolderButton.Bind(wx.EVT_BUTTON, self.onBrowseFolder)
 
     def reload(self):
         # Another account is active now: show its settings.
-        current = db.get_ui_state("enter_action") or "view_thread"
+        current = db.get_ui_state("enter_action") or "post_view_thread"
         self.enterActionChoice.SetSelection(
             next((i for i, (key, _label) in enumerate(ENTER_ACTION_CHOICES) if key == current), 0)
         )
+        self.quoteTargetChoice.SetSelection(
+            next((i for i, (key, _label) in enumerate(QUOTE_TARGET_CHOICES) if key == db.get_quote_target()), 0)
+        )
+        self.pageSizeSpin.SetValue(db.get_page_size())
+        self.downloadFolderText.SetValue(attachments.download_folder())
         self.autoReadDelaySpin.SetValue(db.get_autoread_delay())
         savedProfile = db.get_autoread_profile()
         self.autoReadProfileChoice.SetSelection(
@@ -577,6 +623,10 @@ class GeneralPanel(wx.Panel):
 
     def apply(self):
         db.set_ui_state("enter_action", ENTER_ACTION_CHOICES[self.enterActionChoice.GetSelection()][0])
+        db.set_quote_target(QUOTE_TARGET_CHOICES[self.quoteTargetChoice.GetSelection()][0])
+        db.set_page_size(self.pageSizeSpin.GetValue())
+        folder = self.downloadFolderText.GetValue().strip()
+        db.set_download_folder("" if folder == attachments.default_download_folder() else folder)
         db.set_autoread_delay(self.autoReadDelaySpin.GetValue())
         profileIndex = self.autoReadProfileChoice.GetSelection()
         db.set_autoread_profile(self._autoReadProfileNames[profileIndex - 1] if profileIndex > 0 else "")
@@ -591,6 +641,14 @@ class GeneralPanel(wx.Panel):
         if nowEnabled != wasEnabled:
             from . import set_jetstream_enabled_runtime
             set_jetstream_enabled_runtime(nowEnabled)
+
+    def onBrowseFolder(self, evt):
+        # Translators: Title of the dialog that picks the download folder.
+        dlg = wx.DirDialog(self, _("Choose the folder for downloads"), defaultPath=self.downloadFolderText.GetValue())
+        if dlg.ShowModal() == wx.ID_OK:
+            self.downloadFolderText.SetValue(dlg.GetPath())
+        dlg.Destroy()
+        self.downloadFolderText.SetFocus()
 
     def onClearCache(self, evt):
         account = db.get_active_account()
@@ -635,15 +693,6 @@ class DisplayPanel(wx.Panel):
         currentSort = db.get_ui_state("sort_order") or "newest_first"
         self.sortOrderChoice.SetSelection(0 if currentSort == "newest_first" else 1)
         sizer.Add(self.sortOrderChoice, flag=wx.LEFT | wx.RIGHT | wx.TOP, border=10)
-
-        # Translators: Label for the "show author as display name or handle" dropdown.
-        authorLabel = wx.StaticText(self, label=_("Show &author as:"))
-        sizer.Add(authorLabel, flag=wx.LEFT | wx.TOP, border=10)
-        # Translators: Author dropdown choices: the author's display name, the author's @handle.
-        self.authorModeChoice = wx.Choice(self, choices=[_("Display name"), _("Handle")])
-        authorMode = db.get_ui_state("column1_display") or "display_name"
-        self.authorModeChoice.SetSelection(0 if authorMode == "display_name" else 1)
-        sizer.Add(self.authorModeChoice, flag=wx.LEFT | wx.RIGHT | wx.TOP, border=10)
 
         # Translators: Label for the post-time-format dropdown.
         timeLabel = wx.StaticText(self, label=_("Post &time format:"))
@@ -788,7 +837,6 @@ class DisplayPanel(wx.Panel):
     def reload(self):
         # Another account is active now: show its settings.
         self.sortOrderChoice.SetSelection(0 if (db.get_ui_state("sort_order") or "newest_first") == "newest_first" else 1)
-        self.authorModeChoice.SetSelection(0 if (db.get_ui_state("column1_display") or "display_name") == "display_name" else 1)
         modeValues = [value for _label, value in TIME_MODE_CHOICES]
         currentMode = db.get_ui_state("time_format_mode") or "relative_24h"
         self.timeModeChoice.SetSelection(modeValues.index(currentMode) if currentMode in modeValues else 0)
@@ -833,9 +881,6 @@ class DisplayPanel(wx.Panel):
         webbrowser.open(STRFTIME_REFERENCE_URL)
 
     def apply(self):
-        authorMode = "display_name" if self.authorModeChoice.GetSelection() == 0 else "handle"
-        db.set_ui_state("column1_display", authorMode)
-
         timeMode = TIME_MODE_CHOICES[self.timeModeChoice.GetSelection()][1]
         db.set_ui_state("time_format_mode", timeMode)
 

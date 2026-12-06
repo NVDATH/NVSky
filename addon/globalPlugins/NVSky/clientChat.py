@@ -133,13 +133,49 @@ def _upsert_message_from_raw(account_id: int, convo_id: str, message: dict) -> b
     return True
 
 
-def _sync_convo_messages(dm, convo_id: str, account_id: int, unread_count: int = 0, limit: int = 100):
-    # Raw JSON on purpose: tolerates message types newer than the SDK's models.
-    params = models.ChatBskyConvoGetMessages.Params(convo_id=convo_id, limit=limit)
+def _get_messages_page(dm, convo_id: str, limit: int = 100, cursor: str = None):
+    """(raw messages, cursor of the next older page or None). Raw JSON on purpose: tolerates message types newer than the SDK's models."""
+    params = models.ChatBskyConvoGetMessages.Params(convo_id=convo_id, limit=limit, cursor=cursor)
     response = dm._client.invoke_query(
         "chat.bsky.convo.getMessages", params=params, output_encoding="application/json"
     )
-    rawMessages = response.content.get("messages", []) if isinstance(response.content, dict) else []
+    content = response.content if isinstance(response.content, dict) else {}
+    return content.get("messages", []), content.get("cursor")
+
+
+def _older_cursor_key(account_id: int, convo_id: str) -> str:
+    return f"convo_older:{convo_id}:{account_id}"  # per-account key: ends with the account id
+
+
+def sync_older_messages(client, account_id: int, convo_id: str, limit: int = 100) -> int:
+    """Fetches the next page of older messages of a conversation into the cache; returns how many were new (0 when there are no more)."""
+    dm = get_chat_client(client).chat.bsky.convo
+    key = _older_cursor_key(account_id, convo_id)
+    cursor = db.get_ui_state(key, account_id)
+    if cursor == "":
+        return 0
+    if cursor is None:
+        # No page was fetched through the normal sync yet: the newest page's cursor points at older ones.
+        _newest, cursor = _get_messages_page(dm, convo_id, limit)
+        if not cursor:
+            db.set_ui_state(key, "", account_id)
+            return 0
+    before = len(db.get_messages_for_convo(account_id, convo_id))
+    messages, nextCursor = _get_messages_page(dm, convo_id, limit, cursor)
+    for message in messages:
+        _upsert_message_from_raw(account_id, convo_id, message)
+    db.set_ui_state(key, nextCursor or "", account_id)
+    convo = db.get_convo(account_id, convo_id)
+    # New rows start unread: derive read state from the unread count again, so older messages are read.
+    db.reconcile_message_read_state(account_id, convo_id, (convo.get("unread_count") or 0) if convo else 0)
+    return len(db.get_messages_for_convo(account_id, convo_id)) - before
+
+
+def _sync_convo_messages(dm, convo_id: str, account_id: int, unread_count: int = 0, limit: int = 100):
+    rawMessages, pageCursor = _get_messages_page(dm, convo_id, limit)
+    olderKey = _older_cursor_key(account_id, convo_id)
+    if db.get_ui_state(olderKey, account_id) is None:
+        db.set_ui_state(olderKey, pageCursor or "", account_id)  # "" = nothing older
 
     # "New incoming" = not cached before this sync and not sent by us.
     existingIds = {

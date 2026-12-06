@@ -29,9 +29,15 @@ from .postText import _announce_now
 
 
 class AddListDialog(wx.Dialog):
-    def __init__(self, parent):
-        # Translators: Title of the create-list dialog.
-        super().__init__(parent, title=_("Add list"), size=(420, 320))
+    def __init__(self, parent, existing=None):
+        # existing: a list row (db.get_lists) to edit; the type of a list can't change.
+        if existing:
+            # Translators: Title of the edit-list dialog.
+            title = _("Edit list")
+        else:
+            # Translators: Title of the create-list dialog.
+            title = _("Add list")
+        super().__init__(parent, title=title, size=(420, 320))
 
         sizer = wx.BoxSizer(wx.VERTICAL)
 
@@ -58,10 +64,20 @@ class AddListDialog(wx.Dialog):
             ],
         )
         sizer.Add(self.purposeRadio, flag=wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, border=10)
+        if existing:
+            self.nameText.SetValue(existing["name"] or "")
+            self.descText.SetValue(existing.get("description") or "")
+            self.purposeRadio.SetSelection(1 if existing["purpose"] == client.LIST_PURPOSE_MOD else 0)
+            self.purposeRadio.Enable(False)
 
         btnSizer = wx.StdDialogButtonSizer()
-        # Translators: Button to create the new list.
-        okBtn = wx.Button(self, wx.ID_OK, label=_("&Create"))
+        if existing:
+            # Translators: Button to save the changes made to a list.
+            okLabel = _("&Save")
+        else:
+            # Translators: Button to create the new list.
+            okLabel = _("&Create")
+        okBtn = wx.Button(self, wx.ID_OK, label=okLabel)
         cancelBtn = wx.Button(self, wx.ID_CANCEL)
         btnSizer.AddButton(okBtn)
         btnSizer.AddButton(cancelBtn)
@@ -840,6 +856,13 @@ class ListsWindow(FeedListMixin, ItemActionMixin, UserActionMixin, EmbedViewMixi
         self.Bind(wx.EVT_MENU, lambda e: self.onRemoveList(), removeItem)
         self.Bind(wx.EVT_MENU, lambda e: self.onShowInNewTab(), openTabItem)
         self.Bind(wx.EVT_MENU, lambda e: self.onManageMembers(), membersItem)
+        # Translators: Context menu item to read a list's description.
+        descriptionItem = menu.Append(wx.ID_ANY, _("&Description..."))
+        self.Bind(wx.EVT_MENU, lambda e: self.onShowDescription(), descriptionItem)
+        if lst["creator_did"] == self._account["did"]:
+            # Translators: Context menu item to rename a list or change its description.
+            editItem = menu.Append(wx.ID_ANY, _("&Edit list..."))
+            self.Bind(wx.EVT_MENU, lambda e: self.onEditList(), editItem)
 
         # Mute/Block only apply to moderation lists -- a curation list
         # has no such server-side effect (see client.mute_actor_list's
@@ -1199,6 +1222,69 @@ class ListsWindow(FeedListMixin, ItemActionMixin, UserActionMixin, EmbedViewMixi
         self._loadListsFromCache(select_uri=listUri)
         # Translators: Announced when removing a list fails. {} is the error message.
         nvdaUi.message(_("Could not remove list: {}").format(error))
+
+    def onShowDescription(self, evt=None):
+        lst = self._selectedList
+        if lst is None:
+            # Translators: Announced when trying to read a list's description with none focused.
+            nvdaUi.message(_("No list selected."))
+            return
+        # Translators: Shown when a list has no description.
+        text = (lst.get("description") or "").strip() or _("This list has no description.")
+        wx.MessageBox(text, lst["name"], wx.OK | wx.ICON_INFORMATION, self)
+
+    def onEditList(self, evt=None):
+        lst = self._selectedList
+        if lst is None:
+            # Translators: Announced when trying to edit a list with none focused.
+            nvdaUi.message(_("No list selected."))
+            return
+        if lst["creator_did"] != self._account["did"]:
+            # Translators: Announced when trying to edit a list owned by someone else.
+            nvdaUi.message(_("You can only edit a list you created."))
+            return
+        gui.mainFrame.prePopup()
+        dlg = AddListDialog(self, lst)
+        result = dlg.ShowModal()
+        name, description, _purpose = dlg.getValues()
+        dlg.Destroy()
+        gui.mainFrame.postPopup()
+        self.listTree.SetFocus()
+        if result != wx.ID_OK:
+            return
+        if not name:
+            # Translators: Announced when trying to create a list with no name typed.
+            nvdaUi.message(_("A list needs a name."))
+            return
+        if name == lst["name"] and description == (lst.get("description") or ""):
+            return
+        # Translators: Announced while saving the changes made to a list.
+        nvdaUi.message(_("Saving list, please wait..."))
+
+        def worker():
+            try:
+                atprotoClient = client.get_client_for_active_account()
+                result = client.update_list(atprotoClient, lst["list_uri"], name, description)
+                error = None
+            except Exception as e:
+                result = None
+                error = str(e)
+            wx.CallAfter(self._onEditListDone, lst, name, description, result, error)
+
+        uiutil.start_worker(worker)
+
+    @uiutil.safe_ui_callback
+    def _onEditListDone(self, lst, name, description, result, error):
+        if error:
+            # Translators: Announced when saving the changes made to a list fails. {} is the error message.
+            nvdaUi.message(_("Could not save list: {}").format(error))
+            return
+        row = dict(lst)
+        row.update({"name": name, "description": description, "cid": result["cid"]})
+        db.upsert_list(row)
+        # Translators: Announced after saving the changes made to a list.
+        nvdaUi.message(_("List saved."))
+        self._loadListsFromCache(select_uri=lst["list_uri"])
 
     def onShowInNewTab(self, evt=None):
         if self._selectedList is None:

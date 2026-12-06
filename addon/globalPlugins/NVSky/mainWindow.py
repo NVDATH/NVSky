@@ -35,6 +35,7 @@ Ctrl+Delete (clear the tab's cache) is handled by each tab itself.
 import json
 import wx
 
+import gui
 import ui as nvdaUi
 from logHandler import log
 
@@ -43,6 +44,8 @@ from . import chatDialogs
 from . import uiutil
 from . import soundpack
 from . import keymap
+from . import tabEditor
+from . import tabSpecs
 from .compose import ComposeDialog
 from . import client
 
@@ -78,6 +81,8 @@ class MainWindow(wx.Frame):
         # Translators: Toolbar button, only shown while a Lists tab is active, to find and subscribe to a list by link.
         self.findListsButton = wx.Button(panel, label=_("&Find lists by user..."))
         self.findListsButton.Hide()  # only shown while a Lists tab is active, see onPageChanged
+        # Translators: Toolbar button to edit the current tab (name, columns, filter). The current shortcut is appended automatically.
+        self.editTabButton = wx.Button(panel, label=_("&Edit this tab...") + keymap.hint("edit_tab"))
         # Translators: Toolbar button to open NVSky's settings. The current shortcut is appended automatically.
         self.settingsButton = wx.Button(panel, label=_("&Settings...") + keymap.hint("settings"))
         # Translators: Toolbar button to remove the current removable tab. The current shortcut is appended automatically.
@@ -85,7 +90,7 @@ class MainWindow(wx.Frame):
         # Translators: Toolbar button to close the NVSky window.
         self.closeButton = wx.Button(panel, label=_("&Close"))
         for button in (
-            self.checkUpdatesButton, self.newPostButton, self.findListsButton, self.settingsButton,
+            self.checkUpdatesButton, self.newPostButton, self.findListsButton, self.editTabButton, self.settingsButton,
             self.removeTabButton, self.closeButton,
         ):
             toolbarSizer.Add(button, flag=wx.RIGHT, border=5)
@@ -98,6 +103,7 @@ class MainWindow(wx.Frame):
         self.checkUpdatesButton.Bind(wx.EVT_BUTTON, self.onCheckForUpdates)
         self.newPostButton.Bind(wx.EVT_BUTTON, self.onNewPost)
         self.findListsButton.Bind(wx.EVT_BUTTON, self.onFindLists)
+        self.editTabButton.Bind(wx.EVT_BUTTON, lambda evt: self.editCurrentTab())
         self.settingsButton.Bind(wx.EVT_BUTTON, self.onSettings)
         self.removeTabButton.Bind(wx.EVT_BUTTON, lambda evt: self.removeCurrentTab())
         self.closeButton.Bind(wx.EVT_BUTTON, lambda evt: self.Close())
@@ -164,7 +170,7 @@ class MainWindow(wx.Frame):
                     reload()
                 selectConvo = getattr(candidatePanel, "_selectConvoById", None)
                 if callable(selectConvo):
-                    selectConvo(convoId)
+                    selectConvo(convoId, True)
                 return
 
     def onSettings(self, evt=None):
@@ -173,7 +179,7 @@ class MainWindow(wx.Frame):
 
     # ---------------- tab management ----------------
 
-    def addTab(self, panel, label, select=True, removable=True, play_sound=True):
+    def addTab(self, panel, label, select=True, removable=True, play_sound=True, position=None):
         """
         Adds `panel` (constructed with self.notebook as parent) as a tab.
         removable=False marks a permanent tab (Ctrl+W is a no-op); it has
@@ -183,7 +189,10 @@ class MainWindow(wx.Frame):
         panel.TAB_REMOVABLE = removable
         if removable and play_sound:
             soundpack.play("open_tab")
-        self.notebook.AddPage(panel, label, select)
+        if position is None:
+            self.notebook.AddPage(panel, label, select)
+        else:
+            self.notebook.InsertPage(max(0, min(position, self.notebook.GetPageCount())), panel, label, select)
         self._updateRemoveTabButton()
 
         # The panel's own _updateTitle ran before it was a page; re-run it now.
@@ -330,6 +339,7 @@ class MainWindow(wx.Frame):
                 self.newPostButton.SetLabel(_("&New post...") + newHint)
             # Refreshed here too so a changed keymap shows after the tabs are rebuilt.
             self.checkUpdatesButton.SetLabel(_("Check for &updates") + keymap.hint("check_updates"))
+            self.editTabButton.SetLabel(_("&Edit this tab...") + keymap.hint("edit_tab"))
             self.settingsButton.SetLabel(_("&Settings...") + keymap.hint("settings"))
             self.removeTabButton.SetLabel(_("&Remove current tab") + keymap.hint("remove_tab"))
             if not self._activationSuppressed:
@@ -406,42 +416,116 @@ class MainWindow(wx.Frame):
             # Translators: Announced when Ctrl+W is pressed on a permanent (non-removable) tab.
             nvdaUi.message(_("This tab can't be removed."))
             return
+        self._rememberClosedTab(panel, index)
         onRemoved = getattr(panel, "onTabRemoved", None)
         if callable(onRemoved):
             onRemoved()
         soundpack.play("close_tab")
         self.notebook.DeletePage(index)
 
-    def renameCurrentTab(self):
-        # Changes only TAB_NAME; permanent tabs can't be renamed (same as Ctrl+W).
+    def _rememberClosedTab(self, panel, index):
+        try:
+            account = db.get_active_account()
+            identity = self._getTabIdentity(panel)
+            if account is None or not identity or identity["kind"] == "permanent":
+                return
+            entry = next(
+                (e for e in db.get_open_temp_tabs(account["id"])
+                 if e.get("type") == identity["kind"] and e.get("key") == identity["key"]), None,
+            )
+            if entry is None:
+                return
+            snapshot = {"entry": entry, "position": index}
+            cacheKey = {
+                "thread": f"thread:{identity['key']}", "quotes": f"quotes:{identity['key']}", "user_list": identity["key"],
+            }.get(identity["kind"])
+            if cacheKey:
+                cached = db.get_user_list_cache(account["id"], cacheKey)
+                if cached is not None:
+                    snapshot["cache_key"] = cacheKey
+                    snapshot["cache"] = cached
+            db.push_closed_tab(account["id"], snapshot)
+        except Exception as e:
+            log.error(f"NVSky: remembering a closed tab failed: {e}")
+
+    def reopenClosedTab(self):
+        account = db.get_active_account()
+        snapshot = db.pop_closed_tab(account["id"]) if account is not None else None
+        entry = (snapshot or {}).get("entry")
+        if not isinstance(entry, dict) or not entry.get("type"):
+            # Translators: Announced when the reopen-tab command is used and no removed tab is remembered.
+            nvdaUi.message(_("No closed tab to bring back."))
+            return
+        if self.focusTabByIdentity({"kind": entry["type"], "key": entry.get("key")}):
+            return
+        if snapshot.get("cache_key") and snapshot.get("cache") is not None:
+            db.set_user_list_cache(account["id"], snapshot["cache_key"], snapshot["cache"])
+        db.add_open_temp_tab(account["id"], entry)
+        from . import reopen_temp_tab
+        if not reopen_temp_tab(entry, snapshot.get("position")):
+            # Translators: Announced when a removed tab can't be brought back.
+            nvdaUi.message(_("The tab could not be brought back."))
+
+    def showAccountsMenu(self):
+        from . import account_choices
+        choices = account_choices()
+        if not choices:
+            # Translators: Announced when the accounts menu is asked for and there is no account.
+            nvdaUi.message(_("Add an account first."))
+            return
+        menu = wx.Menu()
+        for accountId, text in choices:
+            item = menu.Append(wx.ID_ANY, text)
+            # After the menu has closed: switching rebuilds this window's tabs.
+            self.Bind(wx.EVT_MENU, lambda e, a=accountId: wx.CallAfter(self._chooseAccount, a), item)
+        self.PopupMenu(menu)
+        menu.Destroy()
+
+    def _chooseAccount(self, accountId):
+        from . import switch_account
+        if accountId == db.current_account_id():
+            account = next((a for a in db.get_all_accounts() if a["id"] == accountId), None)
+            if account is not None:
+                # Translators: Announced when the account chosen in the accounts menu is already active. {} is the account handle.
+                uiutil.announce_after_menu(_("{} is already the active account.").format(account["handle"]))
+            return
+        switch_account(accountId, after_menu=True)
+
+    def editCurrentTab(self):
         index = self.notebook.GetSelection()
         if index == wx.NOT_FOUND:
             return
         panel = self.notebook.GetPage(index)
-        if not getattr(panel, "TAB_REMOVABLE", True):
-            # Translators: Announced when Ctrl+Shift+F2 is pressed on a permanent (non-renameable) tab.
-            nvdaUi.message(_("This tab can't be renamed."))
+        spec = tabSpecs.build_spec(panel)
+        if not spec.hasPages():
+            # Translators: Announced when Edit this tab is used on a tab with nothing to edit.
+            nvdaUi.message(_("There is nothing to edit on this tab."))
             return
-        currentName = getattr(panel, "TAB_NAME", self.notebook.GetPageText(index))
-        dlg = wx.TextEntryDialog(
-            # Translators: Prompt in the rename-tab dialog.
-            # Translators: Title of the rename-tab dialog.
-            self, _("New tab name:"), _("Rename tab"), value=currentName,
-        )
-        if dlg.ShowModal() == wx.ID_OK:
-            newName = dlg.GetValue().strip()
-            if newName:
-                panel.TAB_NAME = newName
-                refreshTitle = getattr(panel, "_updateTitle", None)
-                if callable(refreshTitle):
-                    refreshTitle()
-                # Each temp tab class persists its own rename.
-                onRenamed = getattr(panel, "onTabRenamed", None)
-                if callable(onRenamed):
-                    onRenamed(newName)
-                # Translators: Announced after renaming a tab. {} is the new name.
-                nvdaUi.message(_("Tab renamed to {}.").format(newName))
-        dlg.Destroy()
+        gui.mainFrame.prePopup()
+        tabEditor.TabEditorDialog(self, spec, lambda profile: self._applyTabEdit(panel, profile)).Show()
+
+    def _applyTabEdit(self, panel, profile):
+        # The dialog is not modal: the tab may have been removed meanwhile.
+        if panel not in self.getOpenTabs():
+            return
+        newName = profile.get("name")
+        if newName and newName != getattr(panel, "TAB_NAME", None):
+            self._applyTabName(panel, newName)
+        applyEdit = getattr(panel, "applyTabEdit", None)
+        if callable(applyEdit) and ("filter" in profile or "template" in profile or "search" in profile):
+            applyEdit(profile)
+
+    def _applyTabName(self, panel, newName):
+        panel.TAB_NAME = newName
+        refreshTitle = getattr(panel, "_updateTitle", None)
+        if callable(refreshTitle):
+            refreshTitle()
+        # Each temp tab class persists its own rename.
+        onRenamed = getattr(panel, "onTabRenamed", None)
+        if callable(onRenamed):
+            onRenamed(newName)
+        # Translators: Announced after renaming a tab. {} is the new name.
+        nvdaUi.message(_("Tab renamed to {}.").format(newName))
 
     def onFindLists(self, evt=None):
         index = self.notebook.GetSelection()
@@ -525,8 +609,14 @@ class MainWindow(wx.Frame):
         if keymap.matches(evt, "settings"):
             self.onSettings()
             return
-        if keymap.matches(evt, "rename_tab"):
-            self.renameCurrentTab()
+        if keymap.matches(evt, "edit_tab"):
+            self.editCurrentTab()
+            return
+        if keymap.matches(evt, "reopen_tab"):
+            self.reopenClosedTab()
+            return
+        if keymap.matches(evt, "accounts_menu"):
+            self.showAccountsMenu()
             return
         if keymap.matches(evt, "next_account") or keymap.matches(evt, "previous_account"):
             from . import cycle_account

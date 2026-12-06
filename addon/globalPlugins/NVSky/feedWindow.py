@@ -16,25 +16,23 @@ from . import timeutils
 from . import uiutil
 from . import soundpack
 from . import keymap
+from . import postFilter
+from . import tabSpecs
 from .compose import ComposeDialog
 from .userActions import UserActionMixin
 from .itemActions import ItemActionMixin
 from .embedView import EmbedViewMixin
 from .postText import (
-    COLUMN_DISPLAY_NAME,
+    _announce_now,
+    _author_label,
     _compose_copy_text,
-    _embed_sound_event,
-    _format_post_time,
+    _embed_sound_events,
     _full_post_text,
     _label_visibility,
-    _message_text,
     _post_detail_rows,
     _post_web_url,
-    _visible_embed_text,
-    _visible_message_text,
 )
 
-PAGE_SIZE = 50
 MAX_NETWORK_PAGE_WALK = 5
 
 # Translators: Permanent tab label for the Home feed.
@@ -100,7 +98,46 @@ class RemovableTabMixin:
 
 
 
-class FeedListMixin:
+class TabProfileMixin:
+    """A tab's own saved settings (db.get_tab_profile), loaded on first use. The host sets self._account."""
+
+    def _tabIdentity(self):
+        key = getattr(self, "TAB_KEY", None)
+        if key:
+            return {"kind": "permanent", "key": key}
+        tempType = getattr(self, "TAB_TEMP_TYPE", None)
+        tempKey = getattr(self, "TAB_TEMP_KEY", None)
+        return {"kind": tempType, "key": tempKey} if tempType and tempKey is not None else None
+
+    def _getProfile(self):
+        if getattr(self, "_profile", None) is None:
+            self._profile = db.get_tab_profile(self._tabIdentity()) if self._account else {}
+        return self._profile
+
+    @staticmethod
+    def _storeInterval(stored, profile):
+        if "bg_interval" in profile:
+            if profile["bg_interval"] > 0:
+                stored["bg_interval"] = int(profile["bg_interval"])
+            else:
+                stored.pop("bg_interval", None)
+
+    def _storeTemplate(self, profile, kind):
+        """Saves the row template the Edit tab dialog returned. True when the template in use changed."""
+        stored = dict(self._getProfile())
+        old = tabSpecs.effective_template(stored, kind)
+        if "template" in profile:
+            if profile["template"] != tabSpecs.DEFAULT_TEMPLATES[kind]:
+                stored["template"] = profile["template"]
+            else:
+                stored.pop("template", None)
+        self._storeInterval(stored, profile)
+        self._profile = stored
+        db.set_tab_profile(self._tabIdentity(), stored)
+        return tabSpecs.effective_template(stored, kind) != old
+
+
+class FeedListMixin(TabProfileMixin):
     """
     Shared cache-first paginated list behavior -- lazy-load, status bar,
     loading sound, check-for-updates, focus save/restore, unread
@@ -127,7 +164,9 @@ class FeedListMixin:
         self._checkingUpdates = False
         self._suppressFocusEvents = False
         self._cellCache = {}  # virtual list only: row index -> cell texts, built when first asked for
-        self._cellMode = COLUMN_DISPLAY_NAME
+        self._profile = None  # this tab's own settings (db.get_tab_profile), loaded on first use
+        self._filteredOut = 0  # how many cached posts this tab's filter hides
+        self._columnsTemplate = None  # the row template the list's columns were built for
         # Only meaningful for hosts with SUPPORTS_JUMP_TO_USER = True,
         # but harmless to always set -- keeps _jumpToUserPost/
         # onItemFocused from needing a getattr(..., False) fallback.
@@ -143,9 +182,14 @@ class FeedListMixin:
         self.Bind(wx.EVT_TIMER, self._onTimeRefreshTick, self._timeRefreshTimer)
         self._timeRefreshTimer.Start(60000)
 
-    # Index of the time column: 3 for the standard layout; hosts with other
-    # layouts override it (SetItem on a missing column crashes NVDA).
-    TIME_COLUMN_INDEX = 3
+    # False: the host lays out its own columns and rows (NotificationsWindow).
+    USES_ROW_TEMPLATE = True
+    TEMPLATE_KIND = "post"  # which variables and default template the tab uses (see tabSpecs)
+
+    def _timeColumns(self):
+        # Columns that show the time (SetItem on a missing column crashes NVDA).
+        return tabSpecs.time_columns(self._rowTemplate())
+
     # True: the post list is a _VirtualPostList (needs _rowCells for the host's row layout).
     VIRTUAL_LIST = False
 
@@ -159,16 +203,25 @@ class FeedListMixin:
             return
         if not self.postList.IsShownOnScreen():
             return
+        columns = self._timeColumns()
+        if not columns:
+            return
         if self.VIRTUAL_LIST:
-            for index, cells in self._cellCache.items():
-                if index < len(self._posts) and len(cells) > self.TIME_COLUMN_INDEX:
-                    cells[self.TIME_COLUMN_INDEX] = _format_post_time(self._posts[index].get("indexed_at"))
+            hadFocus = self._listHadFocus()
+            for index in list(self._cellCache):
+                if index < len(self._posts):
+                    self._cellCache[index] = self._rowCells(self._posts[index])
             count = min(len(self._posts), self.postList.GetItemCount())
             if count:
                 self.postList.RefreshItems(0, count - 1)
+            if hadFocus:
+                self._guardRefocusAfter()
             return
         for i, post in enumerate(self._posts):
-            self.postList.SetItem(i, self.TIME_COLUMN_INDEX, _format_post_time(post.get("indexed_at")))
+            cells = self._rowCells(post)
+            for column in columns:
+                if column < len(cells):
+                    self.postList.SetItem(i, column, cells[column])
 
     def _updateTitle(self):
         # Translators: Fallback account label in the window title when no account is active.
@@ -192,32 +245,29 @@ class FeedListMixin:
         # count entirely -- a saved-posts list is a personal reference
         # list the user deliberately built, not a stream to catch up on,
         # so "X unread" doesn't mean anything useful there.
+        filtered = postFilter.active(self._postFilter())
         if getattr(self, "_tracksUnread", True):
-            unread = self._dbGetUnreadCount() if self._account else 0
-            # Translators: Feed-tab status bar text. First {} is tab name, second {} is unread count, third {} is total count.
-            self.statusBar.SetStatusText(_("{} {} unread {} total").format(self.TAB_NAME, unread, len(self._posts)))
+            unread = self._unreadCount() if self._account else 0
+            if filtered:
+                # Translators: Feed-tab status bar text while a filter is on. First {} is tab name, second {} is unread count, third {} is total shown, fourth {} is how many posts the filter hides.
+                text = _("{} {} unread {} total, filter hides {}").format(self.TAB_NAME, unread, len(self._posts), self._filteredOut)
+            else:
+                # Translators: Feed-tab status bar text. First {} is tab name, second {} is unread count, third {} is total count.
+                text = _("{} {} unread {} total").format(self.TAB_NAME, unread, len(self._posts))
+        elif filtered:
+            # Translators: Feed-tab status bar text (no unread tracking) while a filter is on. First {} is tab name, second {} is total shown, third {} is how many posts the filter hides.
+            text = _("{} {} total, filter hides {}").format(self.TAB_NAME, len(self._posts), self._filteredOut)
         else:
             # Translators: Feed-tab status bar text (no unread tracking). First {} is tab name, second {} is total count.
-            self.statusBar.SetStatusText(_("{} {} total").format(self.TAB_NAME, len(self._posts)))
+            text = _("{} {} total").format(self.TAB_NAME, len(self._posts))
+        self.statusBar.SetStatusText(text)
         if getattr(self, "TAB_KEY", None) in ("home", "notifications"):
             from . import refresh_tray
             refresh_tray()
 
-    def _currentAuthorMode(self) -> str:
-        return db.get_ui_state("column1_display") or COLUMN_DISPLAY_NAME
-
-    def _authorLabel(self, post: dict, mode: str) -> str:
-        # For reposts, show WHO reposted it -- that's who you follow and
-        # why it's in your feed -- not the original author (that's named
-        # in the Message column instead, via _message_text). Still
-        # respects the display-name-vs-handle setting like any other post.
-        if post.get("is_repost") and post.get("reposted_by_handle"):
-            if mode == COLUMN_DISPLAY_NAME:
-                return post.get("reposted_by_display_name") or post["reposted_by_handle"]
-            return post["reposted_by_handle"]
-        if mode == COLUMN_DISPLAY_NAME:
-            return post.get("display_name") or post.get("handle") or post.get("author_did")
-        return post.get("handle") or post.get("author_did")
+    def _authorLabel(self, post: dict) -> str:
+        # For a repost this is who reposted it (the original author is named in the message text).
+        return _author_label(post)
 
     def _getFocusedPost(self):
         index = self.postList.GetFocusedItem()
@@ -231,24 +281,90 @@ class FeedListMixin:
         newestFirst = db.get_ui_state("sort_order") != "oldest_first"
         return sorted(posts, key=lambda p: p.get("feed_indexed_at") or p["indexed_at"], reverse=newestFirst)
 
+    def _postFilter(self):
+        return postFilter.clean(self._getProfile().get("filter"))
+
+    def _isVisible(self, post):
+        # Content-label "hide" and this tab's own kind filter.
+        return _label_visibility(post) != "hide" and postFilter.passes(post, self._postFilter())
+
+    def _unreadCount(self):
+        # With a filter on, the unread count is of what is shown, not of everything cached.
+        if postFilter.active(self._postFilter()):
+            return sum(1 for p in self._posts if not p.get("is_read"))
+        return self._dbGetUnreadCount()
+
+    def applyTabEdit(self, profile):
+        """Called with what the Edit tab dialog returned: keeps this tab's own settings and applies them."""
+        stored = dict(self._getProfile())
+        oldFilter = postFilter.clean(stored.get("filter"))
+        oldTemplate = self._rowTemplate()
+        state = oldFilter
+        if "filter" in profile:
+            state = postFilter.clean(profile["filter"])
+            if state:
+                stored["filter"] = state
+            else:
+                stored.pop("filter", None)
+        if self.USES_ROW_TEMPLATE and "template" in profile:
+            if profile["template"] != tabSpecs.DEFAULT_TEMPLATES[self.TEMPLATE_KIND]:
+                stored["template"] = profile["template"]
+            else:
+                stored.pop("template", None)
+        self._storeInterval(stored, profile)
+        self._profile = stored
+        db.set_tab_profile(self._tabIdentity(), stored)
+        if self.USES_ROW_TEMPLATE:
+            self._applyTemplateColumns()
+        self._loadFromCache(reset=True)
+        self._restoreFocusPosition()
+        messages = []
+        if state != oldFilter:
+            if postFilter.active(state):
+                # Translators: Announced after a filter was set on a tab. First {} is how many posts are shown, second {} is how many the filter hides.
+                messages.append(_("Filter set. {} posts shown, {} hidden.").format(len(self._posts), self._filteredOut))
+            else:
+                # Translators: Announced after the filter of a tab was removed. {} is how many posts are shown now.
+                messages.append(_("Filter removed. {} posts shown.").format(len(self._posts)))
+        if self._rowTemplate() != oldTemplate:
+            # Translators: Announced after the row template of a tab was changed.
+            messages.append(_("Row template applied."))
+        if messages:
+            _announce_now(" ".join(messages))
+
     def _loadFromCache(self, reset: bool):
         if self._account is None:
             self.postList.DeleteAllItems()
             return
         if reset:
             posts = self._applySortOrder(self._dbGetPage())
-            self._posts = [p for p in posts if _label_visibility(p) != "hide"]
+            shown = [p for p in posts if _label_visibility(p) != "hide"]
+            state = self._postFilter()
+            self._posts = [p for p in shown if postFilter.passes(p, state)]
+            self._filteredOut = len(shown) - len(self._posts)
         self._render()
 
+    def _rowTemplate(self):
+        return tabSpecs.effective_template(self._getProfile(), self.TEMPLATE_KIND)
+
     def _buildFeedListColumns(self):
-        # Translators: Column header for a post's embed summary (image/video/link/quote).
-        self.postList.InsertColumn(0, _("Embed"), width=140)
-        # Translators: Column header for a post's author.
-        self.postList.InsertColumn(1, _("Author"), width=180)
-        # Translators: Column header for a post's text.
-        self.postList.InsertColumn(2, _("Message"), width=330)
-        # Translators: Column header for when a post was posted/received.
-        self.postList.InsertColumn(3, _("Posted"), width=140)
+        template = self._rowTemplate()
+        self._columnsTemplate = template
+        headers = tabSpecs.column_headers(template, self.TEMPLATE_KIND)
+        widths = tabSpecs.column_widths(template, self.TEMPLATE_KIND)
+        for index, (header, width) in enumerate(zip(headers, widths)):
+            self.postList.InsertColumn(index, header, width=width)
+
+    def _applyTemplateColumns(self):
+        # Rebuilds the columns in place when the tab's template changed; the rows are rendered again afterwards.
+        if self._rowTemplate() == self._columnsTemplate:
+            return
+        self.postList.Freeze()
+        try:
+            self.postList.DeleteAllColumns()
+            self._buildFeedListColumns()
+        finally:
+            self.postList.Thaw()
 
     def _buildStandardFeedSizer(self, extra_top=None, extra_action_widgets=None):
         """
@@ -318,18 +434,12 @@ class FeedListMixin:
         if getattr(self, "TAB_KEY", None) == "home":
             db.set_home_active_filter(self._account["id"], self._feedKey)
 
-    def _rowCells(self, post: dict, mode: str):
-        # Default row layout (Embed/Author/Message/Posted). A host with its own _insertRow needs its own _rowCells to go virtual.
-        return [
-            _visible_embed_text(post),
-            self._authorLabel(post, mode),
-            _visible_message_text(post),
-            _format_post_time(post.get("indexed_at")),
-        ]
+    def _rowCells(self, post: dict):
+        # One text per column of the tab's row template. NotificationsWindow overrides it.
+        return tabSpecs.row_cells(post, self._rowTemplate(), self.TEMPLATE_KIND)
 
-    def _insertRow(self, index: int, post: dict, mode: str):
-        # NotificationsWindow overrides it.
-        cells = self._rowCells(post, mode)
+    def _insertRow(self, index: int, post: dict):
+        cells = self._rowCells(post)
         self.postList.InsertItem(index, cells[0])
         for col in range(1, len(cells)):
             self.postList.SetItem(index, col, cells[col])
@@ -337,7 +447,7 @@ class FeedListMixin:
     def _cellsAt(self, index):
         cells = self._cellCache.get(index)
         if cells is None:
-            cells = self._cellCache[index] = self._rowCells(self._posts[index], self._cellMode)
+            cells = self._cellCache[index] = self._rowCells(self._posts[index])
         return cells
 
     def _cellAt(self, index, col):
@@ -345,7 +455,7 @@ class FeedListMixin:
         if not 0 <= index < len(self._posts):
             return ""
         cells = self._cellsAt(index)
-        return cells[col] if col < len(cells) else ""
+        return uiutil.fit_cell(cells[col]) if col < len(cells) else ""
 
     def _rowParts(self, index):
         if self.VIRTUAL_LIST:
@@ -367,7 +477,6 @@ class FeedListMixin:
         # while this window is already open takes effect via onActivate's
         # _render() call too, without needing a fresh fetch.
         self._posts = self._applySortOrder(self._posts)
-        mode = self._currentAuthorMode()
         hadRows = self.postList.GetItemCount() > 0
 
         focusedUri = None
@@ -379,7 +488,6 @@ class FeedListMixin:
         self._suppressFocusEvents = True
         try:
             if self.VIRTUAL_LIST:
-                self._cellMode = mode
                 self._cellCache = {}
                 self._clearSelection()
                 self.postList.SetItemCount(len(self._posts))
@@ -388,7 +496,7 @@ class FeedListMixin:
             else:
                 self.postList.DeleteAllItems()
                 for i, post in enumerate(self._posts):
-                    self._insertRow(i, post, mode)
+                    self._insertRow(i, post)
 
             restored = False
             if focusedUri:
@@ -508,6 +616,11 @@ class FeedListMixin:
         self._suppressFocusEvents = True
         try:
             if self._posts:
+                if (
+                    self.postList.GetFocusedItem() == targetIndex and self.postList.GetSelectedItemCount() == 1
+                    and self.postList.GetItemState(targetIndex, wx.LIST_STATE_SELECTED)
+                ):
+                    return  # nothing moves: touching it again can make NVDA read the row again
                 # Select() only adds; clear other selections so Alt+A/Alt+U
                 # don't see a multi-selection.
                 self._clearSelection(keep=targetIndex)
@@ -516,6 +629,26 @@ class FeedListMixin:
                 self.postList.EnsureVisible(targetIndex)
         finally:
             self._suppressFocusEvents = False
+
+    def _listHadFocus(self):
+        """True for a virtual list that has the keyboard focus on a row (decide before updating it)."""
+        try:
+            return bool(
+                self.VIRTUAL_LIST and self.postList.GetFocusedItem() != -1 and wx.Window.FindFocus() is self.postList
+            )
+        except RuntimeError:
+            return False
+
+    @uiutil.safe_ui_callback
+    def _guardRefocus(self):
+        row = self.postList.GetFocusedItem()
+        if row != -1 and wx.Window.FindFocus() is self.postList:
+            uiutil.guard_refocus(self.postList, row)
+
+    def _guardRefocusAfter(self):
+        # Again after the deferred focus restore, so the short window covers its native calls too.
+        self._guardRefocus()
+        wx.CallAfter(self._guardRefocus)
 
     def _focusStateKey(self) -> str:
         return f"lastFocus:{self._feedKey}:{self._account['id']}"
@@ -538,8 +671,7 @@ class FeedListMixin:
             if _label_visibility(post) == "warn":
                 soundpack.play_debounced("content_warning")
             else:
-                embedEvent = _embed_sound_event(post.get("embed_json"))
-                if embedEvent:
+                for embedEvent in _embed_sound_events(post.get("embed_json")):
                     soundpack.play_debounced(embedEvent)
 
             if not post.get("is_read"):
@@ -636,8 +768,8 @@ class FeedListMixin:
             try:
                 atprotoClient = client.get_client_for_active_account()
                 for _walk in range(MAX_NETWORK_PAGE_WALK):
-                    cursor = self._syncPage(atprotoClient, cursor, PAGE_SIZE)
-                    foundOlder = bool(self._dbGetPage(before_indexed_at=oldestIndexedAt))
+                    cursor = self._syncPage(atprotoClient, cursor, db.get_page_size())
+                    foundOlder = any(self._isVisible(p) for p in self._dbGetPage(before_indexed_at=oldestIndexedAt))
                     if foundOlder or not cursor:
                         break
             except Exception as e:
@@ -664,8 +796,11 @@ class FeedListMixin:
             # reads from), with no separate limit/append bookkeeping
             # left to drift out of sync.
             oldCount = len(self._posts)
+            hadFocus = self._listHadFocus()
             self._loadFromCache(reset=True)
             self._restoreFocusPosition()
+            if hadFocus:
+                self._guardRefocusAfter()
             addedCount = len(self._posts) - oldCount
             if addedCount <= 0:
                 # Translators: Announced when no genuinely new older posts were added. {} is the tab name.
@@ -707,7 +842,7 @@ class FeedListMixin:
         # must NOT touch self.postList or anything else wx here.
         before = self._dbGetPage(limit=1)
         oldTopUri = before[0]["uri"] if before else None
-        self._syncPage(atprotoClient, None, PAGE_SIZE)
+        self._syncPage(atprotoClient, None, db.get_page_size())
         after = self._dbGetPage(limit=1)
         newTopUri = after[0]["uri"] if after else None
         return newTopUri != oldTopUri
@@ -723,7 +858,7 @@ class FeedListMixin:
         def worker():
             try:
                 atprotoClient = client.get_client_for_active_account()
-                self._syncPage(atprotoClient, None, PAGE_SIZE)
+                self._syncPage(atprotoClient, None, db.get_page_size())
                 error = None
             except Exception as e:
                 error = str(e)
@@ -743,8 +878,11 @@ class FeedListMixin:
         # tab that had new data, not just the visible one; moveFocus is
         # False for any tab that isn't actually on screen right now, so
         # a background refresh can't steal real keyboard focus.
+        hadFocus = self._listHadFocus()
         self._loadFromCache(reset=True)
         self._restoreFocusPosition(moveFocus=moveFocus)
+        if hadFocus:
+            self._guardRefocusAfter()
 
     def onCheckForUpdates(self, evt):
         if self._account is None:
@@ -762,7 +900,7 @@ class FeedListMixin:
         def worker():
             try:
                 atprotoClient = client.get_client_for_active_account()
-                self._syncPage(atprotoClient, None, PAGE_SIZE)
+                self._syncPage(atprotoClient, None, db.get_page_size())
                 error = None
             except Exception as e:
                 error = str(e)
@@ -782,8 +920,11 @@ class FeedListMixin:
 
         # A pinned post (user timelines) always sits first and is never "new".
         oldTopUri = next((p["uri"] for p in self._posts if not p.get("_pinned")), None)
+        hadFocus = self._listHadFocus()
         self._loadFromCache(reset=True)
         self._restoreFocusPosition()
+        if hadFocus:
+            self._guardRefocusAfter()
 
         regular = [p for p in self._posts if not p.get("_pinned")]
         if oldTopUri is None:
@@ -924,17 +1065,14 @@ class FeedListMixin:
         post = self._getFocusedPost()
         if post is None:
             return
-        parts = [
-            self._authorLabel(post, self._currentAuthorMode()),
-            _message_text(post),
-        ]
+        parts = self._rowParts(self.postList.GetFocusedItem())
         url = _post_web_url(post.get("uri"), post.get("handle") or post.get("author_did"))
         uiutil.copy_text_to_clipboard(_compose_copy_text(parts, url))
 
     def _fullPostContent(self, post):
         """(title, text, post whose details are listed) for the full-post dialog."""
         # Translators: Title of the full-post dialog. {} is the post's author.
-        title = _("Post from {}").format(self._authorLabel(post, self._currentAuthorMode()))
+        title = _("Post from {}").format(self._authorLabel(post))
         return title, _full_post_text(post), post
 
     def _showFullPost(self):

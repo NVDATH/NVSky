@@ -17,7 +17,6 @@ from logHandler import log
 from . import client
 from . import db
 
-PAGE_SIZE = 50
 
 
 def _home_feed_display_name(account_id: int, feed_key: str) -> str:
@@ -60,10 +59,10 @@ def sync_home(atprotoClient, account_id: int):
     oldTopUri = before[0]["uri"] if before else None
 
     if feedKey in ("home", "discover"):
-        client.sync_timeline(atprotoClient, account_id, limit=PAGE_SIZE, feed_key=feedKey)
+        client.sync_timeline(atprotoClient, account_id, limit=db.get_page_size(), feed_key=feedKey)
     else:
         # A custom saved feed -- feedKey IS the feed generator's uri.
-        client.sync_feed_generator_page(atprotoClient, account_id, feedKey, limit=PAGE_SIZE)
+        client.sync_feed_generator_page(atprotoClient, account_id, feedKey, limit=db.get_page_size())
 
     after = db.get_feed_page(account_id, feedKey, limit=1)
     newTopUri = after[0]["uri"] if after else None
@@ -76,7 +75,7 @@ def sync_notifications(atprotoClient, account_id: int):
     if "notifications" not in db.get_enabled_tabs():
         return False, []
     beforeCount = db.get_unread_notification_count(account_id)
-    client.sync_notifications(atprotoClient, account_id, limit=PAGE_SIZE)
+    client.sync_notifications(atprotoClient, account_id, limit=db.get_page_size())
     afterCount = db.get_unread_notification_count(account_id)
     if afterCount > beforeCount:
         # Translators: Display name for the Notifications tab in sync-change announcements.
@@ -100,7 +99,7 @@ def sync_saved(atprotoClient, account_id: int):
         before = db.get_feed_page(account_id, feedKey, limit=1)
         oldTopUri = before[0]["uri"] if before else None
         try:
-            syncFn(atprotoClient, account_id, limit=PAGE_SIZE)
+            syncFn(atprotoClient, account_id, limit=db.get_page_size())
         except Exception as e:
             log.error(f"NVSky: background {feedKey} sync failed: {e}")
             continue
@@ -182,7 +181,7 @@ def sync_lists(atprotoClient, account_id: int, my_did: str):
         before = db.get_feed_page(account_id, listUri, limit=1)
         oldTopUri = before[0]["uri"] if before else None
         try:
-            client.sync_list_feed(atprotoClient, account_id, listUri, limit=PAGE_SIZE)
+            client.sync_list_feed(atprotoClient, account_id, listUri, limit=db.get_page_size())
         except Exception as e:
             log.error(f"NVSky: background list sync failed for {listUri}: {e}")
             continue
@@ -208,13 +207,11 @@ def sync_search(atprotoClient, account_id: int):
         oldTopUri = before[0]["uri"] if before else None
         try:
             if kind == "feed":
-                client.sync_feed_generator_page(atprotoClient, account_id, sourceKey, limit=PAGE_SIZE)
+                client.sync_feed_generator_page(atprotoClient, account_id, sourceKey, limit=db.get_page_size())
             else:
                 filters = entry.get("filters") or {}
                 client.sync_search_page(
-                    atprotoClient, account_id, feedKey, sourceKey, limit=PAGE_SIZE,
-                    author=filters.get("author"), since=filters.get("since"),
-                    until=filters.get("until"), lang=filters.get("lang"),
+                    atprotoClient, account_id, feedKey, sourceKey, limit=db.get_page_size(), filters=filters,
                 )
         except Exception as e:
             log.error(f"NVSky: background search sync failed for {feedKey}: {e}")
@@ -239,7 +236,7 @@ def sync_profile(atprotoClient, account_id: int):
             before = db.get_feed_page(account_id, feedKey, limit=1)
             oldTopUri = before[0]["uri"] if before else None
             try:
-                client.sync_author_feed_page(atprotoClient, account_id, did, limit=PAGE_SIZE)
+                client.sync_author_feed_page(atprotoClient, account_id, did, limit=db.get_page_size())
             except Exception as e:
                 log.error(f"NVSky: background user timeline sync failed for {did}: {e}")
                 continue

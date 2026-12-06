@@ -6,6 +6,7 @@ embedView mixins. Leaf module: nothing here imports feedWindow.
 import core
 import datetime
 import json
+import re
 import urllib.parse
 import speech
 import ui as nvdaUi
@@ -15,8 +16,6 @@ from . import client
 from . import timeutils
 from . import uiutil
 from .compose import CONTENT_LABEL_DISPLAY_NAMES
-
-COLUMN_DISPLAY_NAME = "display_name"
 
 REPORT_REASONS = [
     # Translators: Report reason choice.
@@ -50,6 +49,13 @@ def _announce_now(message: str):
 def _format_post_time(iso_timestamp: str) -> str:
     mode, pattern = timeutils.current_mode_and_pattern(db)
     return timeutils.format_timestamp(iso_timestamp, mode=mode, custom_pattern=pattern)
+
+
+def _author_label(post: dict) -> str:
+    """Who a row is shown under: whoever reposted it, else its author (display name when known)."""
+    if post.get("is_repost") and post.get("reposted_by_handle"):
+        return post.get("reposted_by_display_name") or post["reposted_by_handle"]
+    return post.get("display_name") or post.get("handle") or post.get("author_did")
 
 
 def _is_gif_url(url) -> bool:
@@ -87,6 +93,20 @@ def _embed_sound_event(embed_json: str):
     if "external" in embed_type:
         return "embed_gif" if _is_gif_url(embed.get("link_url")) else "embed_link"
     return None
+
+
+def _embed_sound_events(embed_json: str) -> list:
+    """The sounds of an embed, played one after the other: a quote with media gives the quote sound, then the media's."""
+    event = _embed_sound_event(embed_json)
+    if not event:
+        return []
+    try:
+        embed = json.loads(embed_json)
+    except (ValueError, TypeError):
+        return [event]
+    if isinstance(embed, dict) and "recordWithMedia" in embed.get("$type", "") and event != "embed_quote":
+        return ["embed_quote", event]
+    return [event]
 
 
 def _describe_embed(embed_json: str) -> str:
@@ -254,8 +274,8 @@ def _visible_message_text(post: dict) -> str:
     return _message_text(post)
 
 
-def _post_detail_rows(post: dict) -> list:
-    """[(line, link or None)] for the full-post dialog: links in the post, its address, its creation time."""
+def _post_links(post: dict) -> list:
+    """Every link in a post: those in its text, then the link preview."""
     urls = []
     try:
         facets = json.loads(post.get("facets_json") or "[]")
@@ -279,6 +299,36 @@ def _post_detail_rows(post: dict) -> list:
     linkUrl = embed.get("link_url") if isinstance(embed, dict) else None
     if linkUrl and linkUrl not in urls:
         urls.append(linkUrl)
+    return urls
+
+
+_TAG_REGEX = re.compile(r"(?<![\w#])#([^\s#]*[^\s#.,;:!?)\]\"'])")
+
+
+def _post_tags(post: dict) -> list:
+    """The hashtags of a post, without the #: from its tag facets, else found in its text."""
+    tags = []
+    try:
+        facets = json.loads(post.get("facets_json") or "[]")
+    except (ValueError, TypeError):
+        facets = []
+    for facet in facets if isinstance(facets, list) else []:
+        features = facet.get("features") if isinstance(facet, dict) else None
+        for feature in features or []:
+            if isinstance(feature, dict) and feature.get("$type") == "app.bsky.richtext.facet#tag":
+                tag = feature.get("tag")
+                if tag and tag not in tags:
+                    tags.append(tag)
+    if not tags and not post.get("facets_json"):
+        for found in _TAG_REGEX.findall(post.get("text") or ""):
+            if found not in tags:
+                tags.append(found)
+    return tags
+
+
+def _post_detail_rows(post: dict) -> list:
+    """[(line, link or None)] for the full-post dialog: links in the post, its address, its creation time."""
+    urls = _post_links(post)
 
     rows = []
     for url in urls:
@@ -350,7 +400,27 @@ def sync_like_state(post: dict, account_id: int):
             panel._loadFromCache(reset=True)
 
 
+SEARCH_FILTER_KEYS = ("author", "since", "until", "lang", "mentions", "domain", "url", "tag", "sort")
+
+
+def _search_filters(raw):
+    """Clean search filters: every key present, text stripped, tags without #, sort "top" or None (latest)."""
+    raw = raw or {}
+    cleaned = {}
+    for key in SEARCH_FILTER_KEYS:
+        value = str(raw.get(key) or "").strip()
+        if key == "tag":
+            value = " ".join(t.lstrip("#") for t in re.split(r"[\s,]+", value) if t.lstrip("#"))
+        elif key == "sort":
+            value = "top" if value.lower() == "top" else ""
+        cleaned[key] = value or None
+    return cleaned
+
+
 def _search_feed_key(query, filters):
     filters = filters or {}
     parts = [query, filters.get("author") or "", filters.get("since") or "", filters.get("until") or "", filters.get("lang") or ""]
+    extras = [filters.get(key) or "" for key in ("mentions", "domain", "url", "tag", "sort")]
+    if any(extras):
+        parts += extras
     return "search:" + "|".join(parts)

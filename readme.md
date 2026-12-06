@@ -9,15 +9,18 @@ What you can do with NVSky:
 - Read your timeline, notifications, saved posts, and liked posts.
 - Write posts with images, video, link previews, and content labels. Reply to posts, quote them, repost them, like them, and save them.
 - Send and receive direct messages, including group chats.
-- Search for posts, people, starter packs, and feeds.
+- Search for posts, people, starter packs, and feeds, with Bluesky's advanced search options for posts.
 - Manage your lists, follows, mutes, blocks, and muted words.
 - Use several Bluesky accounts and switch between them at any time.
+- Choose what each list row says with row templates, and filter posts by kind, separately for every tab.
 - Hear sounds for actions and events, using sound packs you can customize.
 - Have a list read to you row by row, hands-free, with auto read.
 
 NVSky stores your posts, notifications, chat messages, and lists in an encrypted database on your computer. Your tabs open instantly. NVSky only contacts the network when you ask for updates, or when a scheduled background check is due.
 
-NVSky does not have its own image viewer, video player, or web view. Images and videos are downloaded and opened in whatever program your system uses for them (or sent to the Be My Eyes app). Links open in your normal web browser.
+NVSky does not have its own image viewer, video player, or web view. Images and videos are downloaded and opened in whatever program your system uses for them (or sent to the Be My Eyes app), or saved to a folder you choose. Links open in your normal web browser.
+
+**NVSky was written by an AI.** Its code was developed by Claude, an AI model made by Anthropic. The maintainer supplies the ideas and tests the add-on on a real NVDA with a screen reader. Please read [About this add-on and disclaimer](#about-this-add-on-and-disclaimer) before you rely on it.
 
 ## Contents
 
@@ -27,11 +30,12 @@ NVSky does not have its own image viewer, video player, or web view. Images and 
 - [The main window](#the-main-window)
 - [Keyboard shortcuts that work in the whole window](#keyboard-shortcuts-that-work-in-the-whole-window)
 - [How post lists work](#how-post-lists-work)
-- [The Post action menu (Alt+A)](#the-post-action-menu-altaaa)
+- [The Post action menu (Alt+A)](#the-post-action-menu-alta)
 - [The User action menu (Alt+U)](#the-user-action-menu-altu)
 - [Writing a post](#writing-a-post)
 - [The tabs](#the-tabs): Home, Notifications, Explore, Saved, Likes, Chat, Lists, People
 - [Tabs that open on demand](#tabs-that-open-on-demand)
+- [Editing a tab](#editing-a-tab)
 - [Using more than one account](#using-more-than-one-account)
 - [Real-time updates (Jetstream)](#real-time-updates-jetstream)
 - [Settings](#settings)
@@ -41,6 +45,7 @@ NVSky does not have its own image viewer, video player, or web view. Images and 
 - [Sound packs](#sound-packs)
 - [Privacy and security](#privacy-and-security)
 - [Known issues](#known-issues)
+- [About this add-on and disclaimer](#about-this-add-on-and-disclaimer)
 - [Additional information](#additional-information)
 
 ## Requirements
@@ -91,6 +96,7 @@ The main window holds everything as tabs. Above the tabs is a toolbar that is sh
 - **Check for updates (F5)** refreshes the tab you are on.
 - **New post... (Ctrl+N)** opens the compose window. On the Chat tab this button becomes **New chat...**, and on the Lists tab it becomes **New list...**.
 - **Find lists by user...** appears only on the Lists tab. It searches for someone else's public lists.
+- **Edit this tab... (Ctrl+F2)** opens the dialog where you rename the tab, change its search, filter its posts, and choose what its rows say. See [Editing a tab](#editing-a-tab).
 - **Settings... (Ctrl+P)** opens NVSky's settings.
 - **Remove current tab (Ctrl+W)** closes the current tab, if it is a tab that can be closed. It is hidden on the permanent tabs.
 - **Close** closes the NVSky window.
@@ -103,7 +109,9 @@ When you switch tabs, NVDA speaks the tab's name, and focus moves to the main co
 - **Ctrl+F5** checks every open tab for updates in one go and tells you which ones have something new.
 - **Ctrl+N** starts a new post, chat, or list, depending on the tab you are on.
 - **Ctrl+W** closes the current tab (only for tabs that can be closed).
-- **Ctrl+Shift+F2** renames the current tab (only for tabs that can be closed).
+- **Ctrl+Shift+T** brings back the tab you closed last. See [Tabs that open on demand](#tabs-that-open-on-demand).
+- **Ctrl+F2** edits the current tab: its name, search, filter, and row template. See [Editing a tab](#editing-a-tab).
+- **Alt+W** opens a menu of your accounts, each with its unread count, to switch the active account. See [Using more than one account](#using-more-than-one-account).
 - **Ctrl+1** to **Ctrl+9** jump to the tab in that position.
 - **Ctrl+Shift+Page Up** and **Ctrl+Shift+Page Down** move the current tab left or right. NVSky remembers the order.
 - **Ctrl+P** opens Settings.
@@ -119,14 +127,16 @@ Home, Saved, Likes, Lists (curation lists), Notifications, and every tab that sh
 
 ### What a row shows
 
-Every row has the same columns, and NVDA reads them in order:
+By default every row has these columns, and NVDA reads them in order. You can change the columns of each tab: see [Editing a tab](#editing-a-tab).
 
 - **Embed:** what is attached to the post, for example "Image" (or "Image (2)", followed by the alt text if there is any), "Video", "Link", "Quote post", "Quote + image", "Quote + video", "Quote + link", or "Animated GIF". A post hidden behind a content warning shows "Warning".
-- **Author:** who wrote the post. For a repost it is the person who reposted it, because that is why the post is in your list. The original author is named at the start of the message.
+- **Author:** who wrote the post, by display name, or by handle when the account has no display name. For a repost it is the person who reposted it, because that is why the post is in your list. The original author is named at the start of the message.
 - **Message:** the text of the post. A reply starts with "Reply to @name:", a repost with "Reposted @name:", and a quote adds "Quote from @name:" and the quoted text after the post's own text. Web addresses are shown in full, even where Bluesky's own apps shorten them. A post hidden behind a content warning shows "(Content warning: ...)" with the category names instead of its text.
 - **Posted:** when it was posted, in the format you chose in Settings > Display. Relative times such as "5 minutes ago" update by themselves.
 
-Notifications use the columns Author, Notification, and Received. Chat messages use Reactions, From, Message, Message (more), and Sent.
+Notifications use the columns Author, Notification, and Received. Chat messages use Reactions, From, Message, Message (more), and Sent. User lists (People, followers, following, and so on) use Handle, Display name, and Bio.
+
+A list can show only about 500 characters of a cell. A longer text is cut and ends with "(more...)". The full text is always available: Ctrl+Space opens the full post, and Ctrl+C, Alt+1 to Alt+9, and Space read or copy the whole row.
 
 ### Moving around
 
@@ -139,7 +149,7 @@ Notifications use the columns Author, Notification, and Received. Chat messages 
 
 ### Loading more and refreshing
 
-- **F5** checks for new items.
+- **F5** checks for new items. How many items one request fetches is set by **Posts per request** in Settings > General.
 - **Shift+F5** loads older items beyond what is already on the screen. If a stretch of older posts has nothing new to show, NVSky tells you to press Shift+F5 again to keep looking further back.
 - **Ctrl+Delete** clears this tab's saved copy of its items, after asking you to confirm. This only clears NVSky's local copy and does not delete anything on Bluesky.
 
@@ -151,9 +161,25 @@ Notifications use the columns Author, Notification, and Received. Chat messages 
 ### Other post list keys
 
 - **Enter** does whatever you chose in Settings > General (by default it opens the thread).
-- **Ctrl+Space** reveals the real text of a post that is hidden behind a content warning, once, without changing your settings.
+- **Ctrl+Space** opens the full post: all of its text (the real text too, for a post hidden behind a content warning, once, without changing your settings) and a list of details: the links in the post, its address on bsky.app, when it was created, and its counts of replies, likes, reposts, quotes, and bookmarks. Press **Enter** on a link to open it, **Ctrl+C** to copy a line, and **F5** to refresh the counts. **Escape** closes it.
 - **Delete** deletes the focused post if it is your own. If it is a repost that you made, Delete undoes your repost.
 - **Alt+A** opens the Post action menu and **Alt+U** opens the User action menu. Both are described below.
+
+### Shortcuts for post actions
+
+These keys run a post action straight on the focused post, without opening the menu. In Notifications they act on the post the notification is about.
+
+- **Ctrl+R** replies, and **Ctrl+Shift+R** replies to everyone mentioned in the post.
+- **Ctrl+Q** quotes the post.
+- **Ctrl+T** reposts it, or undoes your repost.
+- **Ctrl+L** likes it or removes your like, and **Ctrl+B** saves it or removes it from Saved.
+- **Ctrl+Shift+A** marks every post of the tab as read.
+- **Ctrl+O** opens the post on bsky.app in your browser.
+- **Ctrl+E** opens a link that is in the post (it asks which one when there are several).
+- **Ctrl+H** searches a hashtag of the post (it asks which one when there are several).
+- **Ctrl+D** downloads the images, video, or animated GIF of the post to your download folder.
+
+Every other post action, and every user action, can be given a shortcut in [Settings > Keymap](#keymap).
 
 ### Checking unread counts of a tab
 
@@ -169,17 +195,23 @@ Press **Alt+A** on a post to open a menu of everything you can do with it. The s
 
 - **Manage post...** appears only on your own posts. It contains Pin or unpin to profile, Edit who can reply, and Delete post.
 - **Reply...** opens the compose window with the post as context.
+- **Reply all...** opens it with the handles of everyone else the post replies to or mentions already typed in. It appears when there is someone to add.
 - **Repost** or **Undo repost**.
 - **Quote post...**
-- **Mark as...** has Read and Unread.
+- **Mark as...** has Read, Unread, and All as read, which marks every post loaded in the tab as read.
 - **Like** or **Unlike**.
 - **Save** or **Unsave**. Saved posts appear in the Saved tab.
 - **Copy...** copies the post text, or a link to the post.
-- **View...** opens the thread, the list of people who liked the post, the people who reposted it, or the posts that quote it. Each opens in its own tab.
-- **Embed...** appears when the post has an image, video, animated GIF, or link. You can open an image, copy it to the clipboard, send it to Be My Eyes, open a video, copy a video address, open a link, or copy a link address. For an animated GIF you can open it in your browser or copy its address.
+- **View...** opens the thread, the list of people who liked the post, the people who reposted it, or the posts that quote it. Each opens in its own tab. It also has **Open in browser** (the post on bsky.app), **Open links...** (a link that is in the post), and **Hashtags...** (searches a hashtag of the post in a new tab).
+- **Quoted post...** appears on a post that quotes another post, and acts on the quoted post: Reply, Quote post, Repost, Like, Save, View thread, View quotes, and Open on bsky.app.
+- **Embed...** appears when the post has an image, video, animated GIF, or link. You can open an image, copy it to the clipboard, send it to Be My Eyes, download it, open a video, copy a video address, download a video, open a link, or copy a link address. For an animated GIF you can open it in your browser, copy its address, or download it. A post with several images also has **Download all images**.
 - **More...** has Share to chat, Mute or Unmute thread, Hide post for me, and Report post.
 
 If you select several posts (with Ctrl+A or by selecting rows), the menu only offers marking them as read or unread.
+
+**Downloads** are saved in the folder you choose in Settings > General (your Downloads folder by default). A file is named after the author and the start of the post's text, and a number is added when that name is taken. A video is saved as one file, put together from the pieces of Bluesky's video stream, which can take a while for a long video. NVSky tells you the folder when it is done.
+
+**Quote posts.** When you reply to, quote, or repost a post that quotes another post, NVSky can ask which of the two you mean. **Quote post actions apply to** in Settings > General chooses between asking every time, always the post shown, and always the quoted post.
 
 ## The User action menu (Alt+U)
 
@@ -238,7 +270,7 @@ Each row shows who did it, what happened, the text of the related post if there 
 - Opening the tab or checking for updates also tells Bluesky you have seen your notifications, so the unread badge in the official app clears too.
 - If many notifications arrive between two checks, NVSky keeps fetching until it catches up.
 
-Which kinds of activity notify you at all is set in Settings > Display (see [Display](#display-settings)).
+Which kinds of activity notify you at all is set in Settings > Display (see [Display](#display)).
 
 ### Explore
 
@@ -246,11 +278,12 @@ Searches Bluesky. There are three parts at the top:
 
 - **Search** is the text box. NVSky searches by itself shortly after you stop typing.
 - **Result type** is a set of radio buttons: **Posts**, **People**, **Starter packs**, and **Feeds**.
-- **Advanced search** (Alt+V) is for Posts only. It opens extra fields: **From handle**, **Since** and **Until** (dates as YYYY-MM-DD), and **Language**. The Alt+V key works when focus is on the panel itself, not while you are typing inside one of its fields.
+- **Advanced search** (Alt+V) is for Posts only. It opens extra fields, all of the options Bluesky's post search offers: **From handle**, **Since** and **Until** (dates as YYYY-MM-DD), **Language** (a code such as en or th), **Mentioning (handle)**, **Link domain** (for example example.com), **Exact link**, **Hashtags (without #)** (several can be typed, separated by spaces, and a post must have all of them), and **Sort order**. The Alt+V key works when focus is on the panel itself, not while you are typing inside one of its fields.
+- **Sort order** is Latest or Top. Top searches for the most popular matching posts. The posts are still listed by date, like every other list.
 
 What you can do with each result type:
 
-- **Posts** use the normal post list keys and the Alt+A and Alt+U menus. **Open in new tab** pins the search as its own tab.
+- **Posts** use the normal post list keys and the Alt+A and Alt+U menus. **Open in new tab** pins the search as its own tab, where **Ctrl+F2** lets you change the search later. See [Editing a tab](#editing-a-tab).
 - **People** have the User action menu (Alt+U). **Open in new tab** pins the people search as its own tab.
 - **Starter packs** have an **Action** menu with View pack details, Follow everyone in this pack, and Open on bsky.app. Following everyone skips people you already follow.
 - **Feeds** have an **Action** menu with View feed (opens a preview tab), Add to my feeds, and Open on bsky.app.
@@ -300,11 +333,16 @@ The Chat tab shows your conversations in a tree on the left, the messages of the
 ### Reading messages
 
 - Selecting a conversation is instant, because it shows what is already saved.
+- At first a conversation holds its newest 100 messages. To read further back, press **Ctrl+Shift+F5** or choose **Load older messages** in the message menu. Each press brings in up to 100 more, and NVSky says how many it loaded, or that there are no older messages.
 - The conversation name in the tree shows tags such as (group), (muted), (locked), (request), and the number of unread messages.
 - A message shows its emoji reactions, who sent it, its text, and when it was sent. A reply shows the start of the message it answers.
 - Messages are marked as read when you move onto them. This is also sent to Bluesky, so the unread count stays right on your other devices.
 - Very long messages are spread over two columns (**Message** and **Message (more)**). To read the whole message in one piece, open the message menu and choose **Show message...**.
-- A shared post appears in the message text as "Shared post from @name: ...".
+- A shared post appears in the message text as "Shared post from @name: ...". Choose **Open shared post** in the message menu to open it on bsky.app.
+
+### Filtering conversations
+
+The **Filter** drop-down above the conversation tree shows **All**, **Unread** (conversations with unread messages), **Direct** (one-to-one chats), **Groups**, or **Requests** (message requests not accepted yet). NVSky says how many conversations match and remembers your choice. The filter is checked again whenever the list is rebuilt, so a conversation you have just read leaves the Unread view at the next refresh, not at once. A conversation that the filter hides but that you open from elsewhere (for example a chat you have just started from the New chat window) switches the filter back to All.
 
 ### Keyboard shortcuts in Chat
 
@@ -317,10 +355,11 @@ The Chat tab shows your conversations in a tree on the left, the messages of the
 - **Space** jumps to the next unread message.
 - **Ctrl+C** copies the focused message.
 - **Ctrl+J** jumps to a message by row number.
+- **Ctrl+Shift+F5** loads older messages of the conversation.
 
 ### Message menu
 
-Press the Menu key or right-click on a message to get: **Reply**, **React...** (pick an emoji; reacting again with your own emoji offers to remove it), **Copy text**, **Show message...**, and **Delete for me** (this removes the message only for you).
+Press the Menu key or right-click on a message to get: **Reply**, **React...** (pick an emoji; reacting again with your own emoji offers to remove it), **Copy text**, **Load older messages**, **Show message...**, **Open shared post** (only on a message that shares a post), and **Delete for me** (this removes the message only for you). The message actions can also be given shortcuts in Settings > Keymap.
 
 ### Writing messages
 
@@ -379,6 +418,8 @@ Press the Menu key or right-click on a list for:
 
 - **Remove list**, for lists you created. Pressing **Delete** on a list does the same. Either way NVSky asks you to confirm.
 - **Show in new tab**, for curation lists.
+- **Description...** shows the list's description.
+- **Edit list...**, for lists you created, changes the list's name and description. The type of a list can't change.
 - **Manage members...** lets you add or remove members. You can only change lists you created, and for other people's lists the members are read-only.
 - **Mute list** or **Unmute list**, and **Block list** or **Unblock list**, for moderation lists.
 
@@ -391,7 +432,9 @@ Other list features:
 
 ## Tabs that open on demand
 
-Many actions open a new tab instead of a window. These tabs can be closed with **Ctrl+W**, renamed with **Ctrl+Shift+F2**, and moved with Ctrl+Shift+Page Up and Down. NVSky remembers them and opens them again next time. When you close one, you go back to the tab you opened it from.
+Many actions open a new tab instead of a window. These tabs can be closed with **Ctrl+W**, renamed or edited with **Ctrl+F2**, and moved with Ctrl+Shift+Page Up and Down. NVSky remembers them and opens them again next time. When you close one, you go back to the tab you opened it from.
+
+If you close one by mistake, press **Ctrl+Shift+T** to bring it back. It returns to the same place with its name and settings. NVSky remembers the last 10 tabs you closed for each account, and a press brings back the most recent one. A person's timeline is loaded again; a thread, a quotes tab, and lists of people come back as they were. If that tab is already open again, you go to it instead.
 
 The kinds of tab that can open on demand are:
 
@@ -399,10 +442,75 @@ The kinds of tab that can open on demand are:
 - **Quotes**, from Post action > View > Quotes. It lists the posts that quote a post. If the quoted post is yours, you can also choose **Detach my post from this quote...**, which removes that quote from your post's quote list without touching the other person's post.
 - **Likes** and **Reposts** of a post, from Post action > View. These are lists of people.
 - **Timeline**, **Followers**, **Following**, and **Known followers** of a person, from User action > View. A person's timeline shows their pinned post first, marked "Pinned:".
-- **Feed preview** and **Search** tabs, from Explore. A feed preview has an **Add to my feeds** button.
+- **Feed preview** and **Search** tabs, from Explore, or a **hashtag search** from Post action > View > Hashtags. A feed preview has an **Add to my feeds** button. In a search tab, **Ctrl+F2** lets you change the search.
 - **A list**, from Lists > Show in new tab.
 - **A conversation**, from Chat > Open in new tab.
 - **People search**, from Explore, with the People result type.
+
+## Editing a tab
+
+Press **Ctrl+F2** (or the **Edit this tab...** button) to change the tab you are on. The dialog shows only what applies to that tab. **OK** applies your changes, and **Cancel** or **Escape** drops them. Each tab keeps its own settings. A tab that opens on demand forgets them when you close it (but **Ctrl+Shift+T** brings them back with the tab).
+
+What the dialog can hold:
+
+- **Tab name**, only for tabs that can be closed.
+- The search of a **search tab**: **Search**, **From handle**, **Since**, **Until**, **Language**, **Mentioning (handle)**, **Link domain**, **Exact link**, **Hashtags (without #)**, and **Sort order**. Changing them points the tab at the new search and loads it. The name changes with the search, unless you gave the tab a name yourself. NVSky refuses a search that another open tab already shows.
+- **Kinds of posts**, on tabs that list posts. See below.
+- **Template**, what each row says. See below.
+
+### Filtering posts by kind
+
+Each kind is set to **Show**, **Hide**, or **Show only**. Press **Space** or **Enter** on a kind to cycle its setting. The kinds are Reposts, Replies, Quote posts, Posts with images, Posts with videos, Posts with animated GIFs, Posts with links, and Posts with a content warning.
+
+- **Hide** removes posts of that kind from the tab.
+- **Show only** keeps only posts of that kind. When several kinds are set to Show only, a post stays if it has any of them.
+- Hide wins over Show only. **Reset filter to show all** sets every kind back to Show.
+
+The filter only decides what the tab shows. It doesn't change what NVSky downloads. While a filter is on, the status bar tells you how many posts it hides, and the unread count of the tab counts only the posts that are shown. The Home count of the notification area icon follows the filter of the Home tab too.
+
+### Row templates
+
+A template is a line of text that says what a row contains. The default of each tab is shown in the dialog, and **Reset to default** puts it back.
+
+- A word starting with `$` is a variable and is replaced by its value, for example `$user`. Write `${user}` when a letter follows it.
+- `|` splits the row into columns. Each column is one cell. Columns that use `$when` keep their relative times up to date.
+- Square brackets make an optional group, such as `[Reply to @$replyto: ]`. The group is left out when a variable inside it is empty.
+- Write `\$`, `\[`, `\]`, `\|`, or `\\` for a literal `$`, `[`, `]`, `|`, or `\`.
+- A comma, semicolon, or space left at the start or end of a cell next to an empty variable is dropped.
+
+For example, `$user | [Reply to @$replyto: ]$text | $when` gives three columns, and the second says nothing extra for a post that isn't a reply.
+
+A column that holds a single variable gets that variable's name as its header, such as Author or Posted. Other columns are named Column 1, Column 2, and so on. A template with one column holding several things is headed Post, Notification, Message, or User.
+
+**Insert variable...** lists the variables with a short description and puts your choice at the cursor. **Preview of a row** shows how the focused row reads, or a made-up row when there is none. If the template has a problem (an unknown variable, a bracket that isn't closed), the preview says so and **OK** doesn't accept it.
+
+Which tabs have a template:
+
+- Post lists (Home, Saved, Likes, Explore posts, Lists, user timelines, search and feed preview tabs) have a template and the kinds filter.
+- Notifications, Chat (and conversation tabs), and the lists of people (People, followers, following, and so on) have a template.
+- The Thread and Quotes tabs and Explore's People results keep their fixed columns.
+
+The variables of a post row:
+
+- `$user`: who the post is shown under: the reposter, else the author.
+- `$userhandle`: the same person's handle, without the @.
+- `$author`, `$authorhandle`: the author of the post, and the author's handle.
+- `$reposter`: who reposted it, empty if nobody did.
+- `$replyto`: the handle being replied to, empty if it isn't a reply.
+- `$text`: the text of the post.
+- `$message`: the text with its reply, repost, and quote wording, as the default Message column.
+- `$quote`, `$quoteauthor`: the text of the quoted post, and its author's handle.
+- `$embed`: what is attached, with the descriptions of images.
+- `$alt`: only the descriptions of the images and video.
+- `$link`: the address of the link preview.
+- `$when`: when it was posted.
+- `$likes`, `$reposts`, `$replies`, `$quotes`: the counts, empty when there are none.
+
+The variables of a notification row: `$user`, `$userhandle`, `$reason` (what happened, such as Liked or Replied), `$subject` (the text of the post it is about), `$subjecthandle`, `$notification` (the reason and the post text together), and `$when`.
+
+The variables of a chat message row: `$reactions`, `$from`, `$message` (the message with its reply and shared-post wording; a long one is cut in two and the rest is in `$more`), `$more` (empty for a short message; put it in the next column), `$text` (only the text), `$replyto`, `$shared` (the post shared in the message), and `$when`.
+
+The variables of a user row: `$handle` (with its @), `$name`, and `$bio`.
 
 ## Using more than one account
 
@@ -414,6 +522,7 @@ To switch the active account you can:
 
 - Choose **Set as active** in Settings > Accounts.
 - Choose the account in the menu of the notification area icon. This menu lists accounts only when you have more than one.
+- Press **Alt+W** in the main window and choose the account in the menu. Each entry shows its unread count. Choosing the account that is already active just says so.
 - Use the **Switch to the next account** and **Switch to the previous account** actions. They have no shortcut until you assign one in [Settings > Keymap](#keymap), and they work while the main window has focus. With only one account, NVSky tells you so.
 
 After a switch NVSky says which account is now active. The tabs of an open main window are rebuilt for the new account, auto read stops, and real-time updates restart for the new account.
@@ -458,7 +567,10 @@ These actions take effect immediately and don't wait for OK. Before you add or s
 
 ### General
 
-- **Enter key action on a post:** what pressing Enter does on a post. Choices are View thread (the default), Reply, Quote post, Repost / Undo repost, Like / Unlike, and Toggle read/unread.
+- **Enter key action on a post:** what pressing Enter does on a post. Choices are View the thread (the default), Toggle read/unread, Open the Post action menu, Open the User action menu, and every post or user action that appears in [Settings > Keymap](#keymap). On a row of a user list, a user action runs on that person, and any other choice opens the User action menu.
+- **Quote post actions apply to:** which post Reply, Reply all, Quote post, and Repost act on when a post quotes another: Ask every time, The post shown, or The quoted post.
+- **Posts per request (10 to 100):** how many items one request to Bluesky fetches when you check for updates or load older items, including background checks. The default is 50.
+- **Download folder:** where downloaded images, videos, and animated GIFs are saved. It starts as your Downloads folder, and **Browse...** picks another.
 - **Auto read delay between rows (seconds, 1 to 10):** how long auto read waits after finishing one row before it reads the next. See [Auto read](#auto-read).
 - **Auto read voice profile:** one of your NVDA configuration profiles, or "(None, keep the current voice)". Auto read speaks each row with that profile's voice settings. See [Auto read](#auto-read).
 - **Speak when background sync finds new content in:** a checklist of categories. For each one you check, NVSky speaks a short announcement when a background check finds something new. All are checked by default. A sound still plays if the sound is enabled for it.
@@ -469,7 +581,6 @@ These actions take effect immediately and don't wait for OK. Before you add or s
 ### Display
 
 - **Feed order:** Newest first or Oldest first. This applies to every post list and to chat messages.
-- **Show author as:** Display name or Handle.
 - **Post time format:** Relative (up to 24 hours, then the full date and time), Relative always (minutes, hours, days, months, or years ago), Full date and time, or Custom format. With a custom format you type a Python strftime pattern. The **strftime format reference...** button opens its documentation in your browser.
 - **Show these tabs:** a checklist of the optional tabs (Notifications, Explore, Saved, Likes, Chat, Lists, and People). Home is always shown. Changing it rebuilds the tabs when you close Settings.
 - **Notification area icon:** see [Notification area icon](#notification-area-icon).
@@ -491,7 +602,7 @@ See [Sound packs](#sound-packs) for how to add your own packs.
 
 ### Keymap
 
-Lists the keyboard shortcuts of NVSky's own windows, so you can see every key and change them. Each row shows the action, its shortcut, and where it works: the main window, tabs with lists, Chat, the new post window, the Settings window, or one of three groups of actions that have no shortcut until you give them one (Post actions, User actions, and Chat message actions). A shortcut is shown as "(fixed)" if it is built in and can't be changed, "(changed)" if it differs from its default, and "Not assigned" if the action has none.
+Lists the keyboard shortcuts of NVSky's own windows, so you can see every key and change them. Each row shows the action, its shortcut, and where it works: the main window, tabs with lists, Chat, the new post window, the Settings window, or one of three groups of actions (Post actions, User actions, and Chat message actions). Most of those have no shortcut until you give them one; a few post actions have defaults, listed under [Shortcuts for post actions](#shortcuts-for-post-actions). A shortcut is shown as "(fixed)" if it is built in and can't be changed, "(changed)" if it differs from its default, and "Not assigned" if the action has none.
 
 - **Change...** (or Enter on a row) asks you to press the new shortcut. Press Escape to cancel.
 - **Remove shortcut** leaves the action without a shortcut.
@@ -519,7 +630,7 @@ NVSky can show an icon in the Windows notification area (the system tray). Its t
 
 In **Settings > Display**, check **Show an icon in the notification area with the unread count**. Two more settings then appear:
 
-- **Count unread items from these tabs in the icon:** choose any of Home, Notifications, and Chat. The Chat count adds up every conversation. The Lists tab is not counted.
+- **Count unread items from these tabs in the icon:** choose any of Home, Notifications, and Chat. The Chat count adds up every conversation. The Lists tab is not counted. The Home count follows the filter of the Home tab, so posts that the filter hides aren't counted.
 - **Icon text:** choose how the count is worded:
   - **Total unread count** gives one total, for example "NVSky: 5 unread".
   - **Unread count of each tab, with tab names** gives each tab, for example "NVSky: Home 3, Noti 2, Chat 1". Tabs with nothing unread are left out, and a count above 99 is shown as 99+. If the text would be too long for Windows, NVSky shows the total instead.
@@ -582,7 +693,7 @@ The file names, all ending in `.wav`, are:
 - Things that arrive: `new_message` and `notification`.
 - The window and its tabs: `main_open`, `main_close`, `open_tab`, and `close_tab`.
 - Feedback: `boundary` (the end of a list), `error`, `ready` (a check or load finished), and `max_length` (text over the length limit).
-- A row gets the focus: `embed_image`, `embed_video`, `embed_gif`, `embed_link`, `embed_quote`, and `content_warning`.
+- A row gets the focus: `embed_image`, `embed_video`, `embed_gif`, `embed_link`, `embed_quote`, and `content_warning`. A quote post with an attachment plays `embed_quote` first, then the sound of the attachment.
 - Auto read: `autoread_start` and `autoread_stop`.
 - `progress`, the looped sound described below.
 
@@ -605,7 +716,7 @@ If you use NVSky on more than one computer, log in separately on each. This is e
 
 ## Known issues
 
-- The conversation list doesn't go past the first 50 conversations, so accounts with more than 50 won't see the rest in the Chat tab.
+- The conversation list doesn't go past the first 50 conversations, so accounts with more than 50 won't see the rest in the Chat tab. Older messages of a conversation are loaded by hand with Ctrl+Shift+F5.
 - Temporary files from opening images and videos are only cleaned up when NVDA starts, so they can stay in your Temp folder for up to about 24 hours.
 - Using more than one account has only been tried with one real account. Switching between two accounts, and background checks of several accounts, have not been tested with real accounts. Switching the active account while the Settings dialog is open, and very large amounts of notifications or chat, have not been fully tested.
 - Several Bluesky features used for group chats and invite links are marked inside NVSky as experimental, because not every case has been tried against a real server. If you get an error in one of these areas, please report it with as much detail as you can.
@@ -616,6 +727,19 @@ If you use NVSky on more than one computer, log in separately on each. This is e
 - Real-time updates (Jetstream) are not available when you follow, and list, roughly 250 accounts or more. See [Real-time updates](#real-time-updates-jetstream).
 - Because the notification area icon is removed and added again when its count changes, NVDA's focus may jump to another icon if you are on the NVSky icon at that moment. NVSky tries to bring focus back, but you may need to move back yourself. See [Notification area icon](#notification-area-icon).
 
+## About this add-on and disclaimer
+
+NVSky was written by an AI. Its code was developed by **Claude**, an AI model made by Anthropic. The person who maintains NVSky came up with the ideas, decided what it should do, and tests the add-on on a real installation of NVDA with a screen reader.
+
+What that means for you:
+
+- Software written by an AI can contain mistakes, as any software can. NVSky has been tried with a small number of accounts only. See [Known issues](#known-issues).
+- NVSky is provided as it is, without any warranty. You use it at your own risk. In particular, check what you send, delete, or change on your account, and check your account's settings, before you rely on any feature.
+- NVSky is an independent project. It is not made, approved, or supported by Bluesky, by NV Access (the makers of NVDA), or by Anthropic.
+- You can stop using NVSky at any time and delete its App Password on Bluesky. See [Logging in](#logging-in) and [Privacy and security](#privacy-and-security).
+
+If you run into a problem, please report it to the maintainer with as much detail as you can.
+
 ## Additional information
 
 NVSky is built on the [atproto](https://github.com/MarshalX/atproto) Python SDK, which talks to Bluesky's AT Protocol servers. We are grateful to its maintainers and contributors.
@@ -624,4 +748,4 @@ The overall design (a multi-tab, multi-account desktop client with locally saved
 
 If you want to compare NVSky with another accessible way to use Bluesky, **[FastSMRW](https://github.com/masonasons/FastSMRW)** is a separate accessible Bluesky client by a different author. It is a standalone application, not an NVDA add-on. Try both and use the one that suits how you work.
 
-NVSky is under active development, so features and shortcuts described here may change between releases. If you run into a problem, please report it with as much detail as you can.
+NVSky is under active development, so features and shortcuts described here may change between releases.

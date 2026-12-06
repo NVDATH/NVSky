@@ -16,6 +16,7 @@ from . import db
 from . import soundpack
 from . import uiutil
 from . import postText
+from . import keymap
 from .compose import ComposeDialog
 
 
@@ -74,6 +75,8 @@ class ItemActionMixin:
         "post_copy_link": "_copyPostLink", "post_view_thread": "_openThread", "post_view_quotes": "_openQuotes",
         "post_share_to_chat": "_shareToChat", "post_mute_thread": "_muteThread", "post_hide": "_hidePost",
         "post_report": "_reportPost", "post_pin": "_togglePinToProfile", "post_edit_replies": "_editReplyPermissions",
+        "post_open_web": "_openPostInBrowser", "post_open_links": "_openPostLinks", "post_hashtags": "_openHashtags",
+        "post_download": "_downloadPostMedia", "post_mark_all_read": "_markAllRead",
     }
 
     def runPostShortcut(self, actionId):
@@ -82,6 +85,8 @@ class ItemActionMixin:
             if actionId in ("post_mark_read", "post_mark_unread"):
                 bulk = getattr(self, "_markSelectedNotificationsRead", None) or self._markSelectedRead
                 bulk(actionId == "post_mark_read")
+            elif actionId == "post_mark_all_read":
+                self._markAllRead()
             else:
                 # Translators: Announced when a post shortcut is used with several posts selected.
                 nvdaUi.message(_("This action needs a single post selected."))
@@ -150,6 +155,8 @@ class ItemActionMixin:
         self._addMenuItem(markMenu, _("&Read"), lambda: self._setMarkRead(post, True))
         # Translators: Submenu item under "Mark as...".
         self._addMenuItem(markMenu, _("&Unread"), lambda: self._setMarkRead(post, False))
+        # Translators: Submenu item under "Mark as...": marks every post of the tab read.
+        self._addMenuItem(markMenu, _("&All as read"), lambda: self._markAllRead())
         # Translators: Post action submenu label.
         menu.AppendSubMenu(markMenu, _("Mar&k as..."))
 
@@ -180,8 +187,43 @@ class ItemActionMixin:
         self._addMenuItem(viewMenu, _("View &reposts..."), lambda: self._openUserListForPost("reposts", post))
         # Translators: Submenu item under "View...", opens posts quoting this one.
         self._addMenuItem(viewMenu, _("View &quotes..."), lambda: self._openQuotes(post))
+        # Translators: Submenu item under "View...", opens the post on bsky.app in the browser.
+        self._addMenuItem(viewMenu, _("Open in &browser"), lambda: self._openPostInBrowser(post))
+        # Translators: Submenu item under "View...", opens a link that is in the post.
+        self._addMenuItem(viewMenu, _("Open lin&ks..."), lambda: self._openPostLinks(post))
+        # Translators: Submenu item under "View...", searches a hashtag of the post.
+        self._addMenuItem(viewMenu, _("&Hashtags..."), lambda: self._openHashtags(post))
         # Translators: Post action submenu label.
         menu.AppendSubMenu(viewMenu, _("&View..."))
+
+        if post.get("quoted_author_handle"):
+            quotedMenu = wx.Menu()
+            # Translators: Submenu item under "Quoted post...".
+            self._addMenuItem(quotedMenu, _("&Reply..."),
+                               lambda: self._actOnQuoted(post, lambda t: self._openReply(t, chosen=True)))
+            # Translators: Submenu item under "Quoted post...".
+            self._addMenuItem(quotedMenu, _("&Quote post..."),
+                               lambda: self._actOnQuoted(post, lambda t: self._openQuote(t, chosen=True)))
+            # Translators: Submenu item under "Quoted post...": reposts it, or undoes the repost.
+            self._addMenuItem(quotedMenu, _("Re&post / Undo repost"),
+                               lambda: self._actOnQuoted(post, lambda t: self._toggleRepost(t, chosen=True)))
+            # Translators: Submenu item under "Quoted post...": likes it, or removes the like.
+            self._addMenuItem(quotedMenu, _("&Like / Unlike"),
+                               lambda: self._actOnQuoted(post, self._togglePostLike))
+            # Translators: Submenu item under "Quoted post...": saves it, or removes it from Saved.
+            self._addMenuItem(quotedMenu, _("&Save / Unsave"),
+                               lambda: self._actOnQuoted(post, self._toggleBookmark))
+            # Translators: Submenu item under "Quoted post...", opens the full thread.
+            self._addMenuItem(quotedMenu, _("View &thread..."),
+                               lambda: self._actOnQuoted(post, self._openThread))
+            # Translators: Submenu item under "Quoted post...", opens posts quoting it.
+            self._addMenuItem(quotedMenu, _("View q&uotes..."),
+                               lambda: self._actOnQuoted(post, self._openQuotes))
+            # Translators: Submenu item under "Quoted post...", opens it on bsky.app.
+            self._addMenuItem(quotedMenu, _("&Open on bsky.app"),
+                               lambda: self._actOnQuoted(post, self._openPostInBrowser))
+            # Translators: Post action submenu label, for acting on the post that a quote post quotes.
+            menu.AppendSubMenu(quotedMenu, _("Quote&d post..."))
 
         embedMenu = self._buildViewEmbedMenu(post)
         if embedMenu is not None:
@@ -400,29 +442,31 @@ class ItemActionMixin:
         db.set_post_thread_muted(post["uri"], wasMuted)
         self._onActionDone(None, error)
 
+    def _enterAction(self):
+        """The action chosen for Enter in Settings: toggle_read, menu_post, menu_user, or a keymap post_* / user_* id."""
+        action = db.get_ui_state("enter_action")
+        if action in ("toggle_read", "menu_post", "menu_user") or keymap.is_post_or_user_action(action):
+            return action
+        return "post_view_thread"
+
     def onItemActivated(self, evt):
         post = self._getFocusedPost()
         if post is None:
             return
-        action = db.get_ui_state("enter_action") or "view_thread"
-
-        if action == "mark_read":
+        action = self._enterAction()
+        if action == "toggle_read":
             if self.postList.GetSelectedItemCount() > 1:
                 self._markSelectedRead(not post.get("is_read"))
             else:
                 self._setMarkRead(post, not post.get("is_read"))
-            return
-
-        if action == "reply":
-            self._openReply(post)
-        elif action == "quote":
-            self._openQuote(post)
-        elif action == "repost":
-            self._toggleRepost(post)
-        elif action == "like":
-            self._togglePostLike(post)
+        elif action == "menu_post":
+            self.onPostAction()
+        elif action == "menu_user":
+            self.onUserAction()
+        elif keymap.is_user_action(action):
+            self.runUserShortcut(action, post["author_did"], post.get("handle"), post.get("display_name"))
         else:
-            self._openThread(post)
+            self.runPostShortcut(action)
 
     def _hidePost(self, post):
         db.hide_post(post["uri"])
@@ -806,6 +850,12 @@ class ItemActionMixin:
         """
         if not post.get("quoted_author_handle"):
             return False
+        target = db.get_quote_target()
+        if target == "post":
+            return False
+        if target == "quoted":
+            self._actOnQuoted(post, run)
+            return True
 
         def preview(text):
             text = uiutil.single_line(text or "")
@@ -1026,6 +1076,22 @@ class ItemActionMixin:
         else:
             # Translators: Announced after marking several posts unread. {} is the count.
             postText._announce_now(_("Marked {} posts as unread.").format(len(posts)))
+
+    def _bulkMarkRead(self, rows):
+        db.mark_posts_read([row["uri"] for row in rows])
+
+    def _markAllRead(self, post=None):
+        rows = [row for row in getattr(self, "_posts", []) if not row.get("is_read")]
+        if not rows:
+            # Translators: Announced when everything in a tab was marked read and nothing was unread.
+            postText._announce_now(_("Nothing unread in this tab."))
+            return
+        self._bulkMarkRead(rows)
+        for row in rows:
+            row["is_read"] = 1
+        self._updateStatusBar()
+        # Translators: Announced after marking several posts read. {} is the count.
+        postText._announce_now(_("Marked {} posts as read.").format(len(rows)))
 
     def _getRelevantUsers(self, post):
         authorHandle = post.get("handle") or post.get("author_did")

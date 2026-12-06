@@ -17,6 +17,7 @@ from . import soundpack
 from . import uiutil
 from . import keymap
 from . import postText
+from . import tabSpecs
 
 
 class UserActionMixin:
@@ -250,8 +251,7 @@ class UserActionMixin:
             })
 
     def _displayLabel(self, handle, display_name=None):
-        mode = db.get_ui_state("column1_display") or postText.COLUMN_DISPLAY_NAME
-        if mode == postText.COLUMN_DISPLAY_NAME and display_name:
+        if display_name:
             return display_name
         # Translators: Fallback user label when neither display name nor handle is known.
         return f"@{handle}" if handle else _("unknown user")
@@ -633,18 +633,43 @@ class UserListMixin:
     before render, and implement self._userListLabel() -> str.
     """
 
+    def _userRowTemplate(self):
+        # A user list tab keeps its own template; other hosts (Explore's People results) use the default.
+        if getattr(self, "TEMPLATE_KIND", None) == "user":
+            return tabSpecs.effective_template(self._getProfile(), "user")
+        return tabSpecs.DEFAULT_TEMPLATES["user"]
+
     def _buildUserListColumns(self):
-        # Translators: Column header for a user's handle in a user list.
-        self.userList.InsertColumn(0, _("Handle"), width=180)
-        # Translators: Column header for a user's display name in a user list.
-        self.userList.InsertColumn(1, _("Display name"), width=180)
-        # Translators: Column header for a user's bio in a user list.
-        self.userList.InsertColumn(2, _("Bio"), width=300)
+        template = self._userRowTemplate()
+        self._userColumnsTemplate = template
+        headers = tabSpecs.column_headers(template, "user")
+        widths = tabSpecs.column_widths(template, "user")
+        for index, (header, width) in enumerate(zip(headers, widths)):
+            self.userList.InsertColumn(index, header, width=width)
+
+    def _applyUserTemplateColumns(self):
+        if self._userRowTemplate() == getattr(self, "_userColumnsTemplate", None):
+            return
+        self.userList.Freeze()
+        try:
+            self.userList.DeleteAllColumns()
+            self._buildUserListColumns()
+        finally:
+            self.userList.Thaw()
+
+    def applyTabEdit(self, profile):
+        # For user list tabs, which also mix in TabProfileMixin.
+        if self._storeTemplate(profile, "user"):
+            self._applyUserTemplateColumns()
+            self._renderUsers()
+            # Translators: Announced after the row template of a tab was changed.
+            postText._announce_now(_("Row template applied."))
 
     def _insertUserRow(self, index, user):
-        self.userList.InsertItem(index, f'@{user["handle"]}')
-        self.userList.SetItem(index, 1, user.get("display_name") or "")
-        self.userList.SetItem(index, 2, (user.get("description") or "").replace("\n", " "))
+        cells = tabSpecs.row_cells(user, self._userRowTemplate(), "user")
+        self.userList.InsertItem(index, cells[0])
+        for column in range(1, len(cells)):
+            self.userList.SetItem(index, column, cells[column])
 
     def _renderUsers(self, target_index=None):
         previouslyFocused = self.userList.GetFocusedItem()
@@ -719,6 +744,18 @@ class UserListMixin:
             nvdaUi.message(_("No user selected."))
             return
         self.showUserActionMenu(user["did"], user["handle"], user.get("display_name"))
+
+    def onUserActivated(self, evt=None):
+        user = self._getFocusedUser()
+        if user is None:
+            # Translators: Announced when the user-action menu (Alt+U) is invoked with no user focused.
+            nvdaUi.message(_("No user selected."))
+            return
+        action = db.get_ui_state("enter_action")
+        if keymap.is_user_action(action):
+            self.runUserShortcut(action, user["did"], user["handle"], user.get("display_name"))
+        else:
+            self.showUserActionMenu(user["did"], user["handle"], user.get("display_name"))
 
     def onUserListCharHook(self, evt):
         inList = self.FindFocus() is self.userList

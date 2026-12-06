@@ -46,7 +46,7 @@ DB_KEY_PATH = os.path.join(DB_DIR, "db.key")
 _DB_FILE_RE = re.compile(r"^nvsky(?:_(\d+))?\.db(?:-wal|-shm)?$")
 
 # ui_state keys stored in the central database; every other key belongs to an account.
-SHARED_UI_KEYS = frozenset({"keymap"})
+SHARED_UI_KEYS = frozenset({"keymap", "download_folder", "page_size"})
 SHARED_UI_PREFIXES = ("bg_enabled:",)
 
 
@@ -1106,6 +1106,18 @@ def mark_post_read(uri: str):
         conn.commit()
 
 
+def mark_posts_read(uris):
+    with _connect() as conn:
+        conn.executemany("UPDATE posts SET is_read = 1 WHERE uri = ?", [(u,) for u in uris])
+        conn.commit()
+
+
+def mark_notifications_read(uris):
+    with _connect() as conn:
+        conn.executemany("UPDATE notifications SET is_read = 1 WHERE uri = ?", [(u,) for u in uris])
+        conn.commit()
+
+
 def mark_post_unread(uri: str):
     with _connect() as conn:
         conn.execute("UPDATE posts SET is_read = 0 WHERE uri = ?", (uri,))
@@ -1426,6 +1438,71 @@ def set_jetstream_enabled(enabled: bool):
     set_ui_state("jetstream_enabled", "1" if enabled else "0")
 
 
+def get_download_folder() -> str:
+    """Folder where downloaded media is saved ("" = the Downloads folder of the user)."""
+    return get_ui_state("download_folder") or ""
+
+
+def set_download_folder(path: str) -> None:
+    set_ui_state("download_folder", path or "")
+
+
+def get_page_size() -> int:
+    """How many posts one request fetches (10 to 100)."""
+    try:
+        return max(10, min(100, int(get_ui_state("page_size"))))
+    except (TypeError, ValueError):
+        return 50
+
+
+def set_page_size(size: int) -> None:
+    set_ui_state("page_size", str(max(10, min(100, int(size)))))
+
+
+QUOTE_TARGETS = ("ask", "post", "quoted")
+
+
+def get_quote_target() -> str:
+    """Which post an action on a quote post applies to: ask, the post shown or the quoted post."""
+    value = get_ui_state("quote_target")
+    return value if value in QUOTE_TARGETS else "ask"
+
+
+def set_quote_target(value: str) -> None:
+    set_ui_state("quote_target", value if value in QUOTE_TARGETS else "ask")
+
+
+CLOSED_TABS_MAX = 10
+
+
+def push_closed_tab(account_id: int, snapshot: dict):
+    """Remembers a removed temp tab (its entry, and the cached posts of a thread or quotes tab) so it can be reopened."""
+    key = f"closed_tabs:{account_id}"
+    try:
+        stack = json.loads(get_ui_state(key, account_id) or "[]")
+    except (ValueError, TypeError):
+        stack = []
+    if not isinstance(stack, list):
+        stack = []
+    stack.append(snapshot)
+    del stack[:-CLOSED_TABS_MAX]
+    set_ui_state(key, json.dumps(stack), account_id)
+
+
+def pop_closed_tab(account_id: int):
+    """The most recently removed temp tab, or None."""
+    key = f"closed_tabs:{account_id}"
+    try:
+        stack = json.loads(get_ui_state(key, account_id) or "[]")
+    except (ValueError, TypeError):
+        stack = []
+    if not isinstance(stack, list) or not stack:
+        return None
+    snapshot = stack.pop()
+    set_ui_state(key, json.dumps(stack), account_id)
+    return snapshot if isinstance(snapshot, dict) else None
+
+
 def get_tray_enabled() -> bool:
     # On unless the user turned it off.
     return get_ui_state("tray_enabled") != "0"
@@ -1633,7 +1710,7 @@ def remove_open_temp_tab(account_id: int, tab_type: str, key: str):
 def set_temp_tab_custom_name(account_id: int, tab_type: str, key: str, name: str):
     """
     Persists a user-chosen rename for a temp tab (see MainWindow.
-    renameCurrentTab -> panel.onTabRenamed) directly into its existing
+    _applyTabName -> panel.onTabRenamed) directly into its existing
     open_temp_tabs entry, so it survives past this session instead of
     being lost on close. No-ops silently if the entry isn't found
     (shouldn't normally happen -- the entry is written when the tab is
@@ -1645,6 +1722,57 @@ def set_temp_tab_custom_name(account_id: int, tab_type: str, key: str, name: str
             t["custom_name"] = name
             break
     set_ui_state(f"open_temp_tabs:{account_id}", json.dumps(tabs), account_id)
+
+
+def get_tab_profile(identity) -> dict:
+    """
+    A tab's own customizations, e.g. {"filter": {...}}, for the tab with this identity ({"kind", "key"},
+    see MainWindow._getTabIdentity); {} when it has none. A permanent tab's profile lives in ui_state
+    (per account); a temp tab's inside its open_temp_tabs entry, so it goes when the tab is removed.
+    """
+    if not identity:
+        return {}
+    kind, key = identity.get("kind"), identity.get("key")
+    if kind == "permanent":
+        raw = get_ui_state(f"tab_profile:{key}")
+        try:
+            data = json.loads(raw) if raw else {}
+        except (ValueError, TypeError):
+            data = {}
+        return data if isinstance(data, dict) else {}
+    accountId = current_account_id()
+    if accountId is None:
+        return {}
+    for entry in get_open_temp_tabs(accountId):
+        if entry.get("type") == kind and entry.get("key") == key:
+            profile = entry.get("profile")
+            return profile if isinstance(profile, dict) else {}
+    return {}
+
+
+def set_tab_profile(identity, profile: dict):
+    """Stores a tab's customizations (see get_tab_profile); an empty profile removes them."""
+    if not identity:
+        return
+    kind, key = identity.get("kind"), identity.get("key")
+    if kind == "permanent":
+        if profile:
+            set_ui_state(f"tab_profile:{key}", json.dumps(profile))
+        else:
+            delete_ui_state(f"tab_profile:{key}")
+        return
+    accountId = current_account_id()
+    if accountId is None:
+        return
+    tabs = get_open_temp_tabs(accountId)
+    for t in tabs:
+        if t.get("type") == kind and t.get("key") == key:
+            if profile:
+                t["profile"] = profile
+            else:
+                t.pop("profile", None)
+            break
+    set_ui_state(f"open_temp_tabs:{accountId}", json.dumps(tabs), accountId)
 
 
 def get_tab_order(account_id: int) -> list:

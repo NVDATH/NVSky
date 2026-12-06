@@ -73,7 +73,7 @@ class NotificationsWindow(FeedListMixin, ItemActionMixin, UserActionMixin, Embed
     TAB_KEY = "notifications"
     SUPPORTS_FOCUS_NEXT_UNREAD = True
     SUPPORTS_SELECT_ALL = True
-    TIME_COLUMN_INDEX = 2  # Author(0)/Notification(1)/Received(2): 3 columns, not the usual 4
+    TEMPLATE_KIND = "notification"
     VIRTUAL_LIST = True
 
     def __init__(self, parent):
@@ -88,12 +88,7 @@ class NotificationsWindow(FeedListMixin, ItemActionMixin, UserActionMixin, Embed
         sizer = wx.BoxSizer(wx.VERTICAL)
 
         self.postList = _VirtualPostList(self, self._cellAt)
-        # Translators: Column header for a notification's author.
-        self.postList.InsertColumn(0, _("Author"), width=180)
-        # Translators: Column header for a notification's content.
-        self.postList.InsertColumn(1, _("Notification"), width=400)
-        # Translators: Column header for when a notification was received.
-        self.postList.InsertColumn(2, _("Received"), width=140)
+        self._buildFeedListColumns()
         sizer.Add(self.postList, proportion=1, flag=wx.EXPAND | wx.ALL, border=10)
 
         actionRow = wx.BoxSizer(wx.HORIZONTAL)
@@ -138,13 +133,6 @@ class NotificationsWindow(FeedListMixin, ItemActionMixin, UserActionMixin, Embed
             nvdaUi.message(_("{} tab").format(self.TAB_NAME))
             self._restoreFocusPosition()
 
-    def _rowCells(self, notif: dict, mode: str):
-        return [
-            self._authorLabel(notif, mode),
-            _describe_notification(notif),
-            _format_post_time(notif.get("indexed_at")),
-        ]
-
     def _dbGetPage(self, before_indexed_at=None, limit=None):
         return db.get_notification_page(self._account["id"], before_indexed_at=before_indexed_at, limit=limit)
 
@@ -180,27 +168,24 @@ class NotificationsWindow(FeedListMixin, ItemActionMixin, UserActionMixin, Embed
         notif = self._getFocusedPost()
         if notif is None:
             return
-        action = db.get_ui_state("enter_action") or "view_thread"
-        if action == "mark_read":
+        action = self._enterAction()
+        if action == "toggle_read":
             read = not notif.get("is_read")
             if self.postList.GetSelectedItemCount() > 1:
                 self._markSelectedNotificationsRead(read)
             else:
                 self._setMarkRead(None, read)
-            return
-        post = self._getActionablePost()
-        if post is None:
-            return
-        if action == "reply":
-            self._openReply(post)
-        elif action == "quote":
-            self._openQuote(post)
-        elif action == "repost":
-            self._toggleRepost(post)
-        elif action == "like":
-            self._togglePostLike(post)
+        elif action == "menu_post":
+            self.onPostAction()
+        elif action == "menu_user":
+            self.onUserAction()
+        elif keymap.is_user_action(action):
+            self.runUserShortcut(action, notif["author_did"], notif["handle"], notif.get("display_name"))
         else:
-            self._openThread(post)
+            self.runPostShortcut(action)
+
+    def _bulkMarkRead(self, rows):
+        db.mark_notifications_read([row["uri"] for row in rows])
 
     def onDeletePostShortcut(self):
         # Delete would otherwise target the post behind the notification.
@@ -219,17 +204,13 @@ class NotificationsWindow(FeedListMixin, ItemActionMixin, UserActionMixin, Embed
         notif = self._getFocusedPost()
         if notif is None:
             return
-        parts = [
-            self._authorLabel(notif, self._currentAuthorMode()),
-            _describe_notification(notif),
-            _format_post_time(notif.get("indexed_at")),
-        ]
+        parts = self._rowParts(self.postList.GetFocusedItem())
         url = _post_web_url(notif.get("subject_uri"), notif.get("subject_author_handle"))
         uiutil.copy_text_to_clipboard(_compose_copy_text(parts, url))
 
     def _fullPostContent(self, notif):
         # Translators: Title of the full-notification dialog. {} is who the notification is from.
-        title = _("Notification from {}").format(self._authorLabel(notif, self._currentAuthorMode()))
+        title = _("Notification from {}").format(self._authorLabel(notif))
         subjectUri = notif.get("subject_uri")
         return title, _describe_notification(notif), db.get_post(subjectUri) if subjectUri else None
 
@@ -309,7 +290,10 @@ class NotificationsWindow(FeedListMixin, ItemActionMixin, UserActionMixin, Embed
         # Reload from DB rather than patch in-memory state -- avoids
         # guessing the notification dict's exact read-status key name,
         # and guarantees the status bar's unread count matches reality.
+        hadFocus = self._listHadFocus()
         self._loadFromCache(reset=True)
+        if hadFocus:
+            self._guardRefocusAfter()
         # Translators: Announced after marking notifications read.
         # Translators: Announced after marking notifications unread.
         _announce_now(_("Marked as read.") if read else _("Marked as unread."))

@@ -90,6 +90,45 @@ def focus_check_updates_button(window):
         button.SetFocus()
 
 
+CELL_LIMIT = 511  # a list cell shows at most 511 UTF-16 units
+
+
+def fit_cell(text):
+    """Cuts a cell text the list control cannot show whole and ends it with "(more...)"."""
+    if len(text) * 2 <= CELL_LIMIT:
+        return text
+    data = text.encode("utf-16-le", "surrogatepass")
+    if len(data) // 2 <= CELL_LIMIT:
+        return text
+    # Translators: Ends a list cell whose text was cut because a list cell holds only about 500 characters. The full text is in the full post dialog.
+    marker = _("(more...)")
+    keep = CELL_LIMIT - len(marker.encode("utf-16-le", "surrogatepass")) // 2 - 1
+    return data[:keep * 2].decode("utf-16-le", "ignore").rstrip() + " " + marker
+
+
+# After a virtual list is updated while it has the focus, NVDA gets a second focus event for the row that
+# already had it and reads it again. The list host records (window handle, row, expiry); the global plugin
+# drops that one repeated event (see refocus_guarded).
+_REFOCUS_WINDOW_S = 0.5
+_refocus_guard = None
+
+
+def guard_refocus(list_ctrl, row):
+    global _refocus_guard
+    try:
+        # IAccessible child ids of list rows start at 1.
+        _refocus_guard = (list_ctrl.GetHandle(), row + 1, time.monotonic() + _REFOCUS_WINDOW_S)
+    except RuntimeError:
+        _refocus_guard = None
+
+
+def refocus_guarded(obj):
+    guard = _refocus_guard
+    if guard is None or time.monotonic() >= guard[2]:
+        return False
+    return getattr(obj, "windowHandle", None) == guard[0] and getattr(obj, "IAccessibleChildID", None) == guard[1]
+
+
 _jump_title = ""
 _jump_suppress_until = 0.0
 
