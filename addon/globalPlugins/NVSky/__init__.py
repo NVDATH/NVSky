@@ -30,30 +30,30 @@ from logHandler import log
 
 addonHandler.initTranslation()
 
-from . import db
-from . import bgsync
-from . import client
-from . import uiutil
-from . import soundpack
-from . import attachments
-from . import jetstream
-from . import postFilter
-from . import timeutils
-from .postText import _label_visibility
-from .settings import NVSkySettingsDialog, LoginDialog
-from .feedWindow import FeedWindow, FeedListMixin
-from .notificationsWindow import NotificationsWindow
-from .listsWindow import ListsWindow, ListTabWindow
-from .exploreWindow import ExploreWindow
-from .peopleWindow import PeopleWindow
-from .feedTabs import UserListTabWindow, UserTimelineTabWindow, FeedPreviewTabWindow, SavedWindow, LikesWindow
-from .postTabs import ThreadTabWindow, QuotesTabWindow
-from .mainWindow import MainWindow
-from .chatWindow import ChatWindow, ConvoTabWindow
-from .compose import ComposeDialog
-from . import tray
-from . import autoread
-from . import keymap
+from .base import db
+from .bsky import bgsync
+from .bsky import client
+from .base import uiutil
+from .base import soundpack
+from .bsky import attachments
+from .bsky import jetstream
+from .posts import postFilter
+from .base import timeutils
+from .posts.postText import _label_visibility
+from .shell.settings import NVSkySettingsDialog, LoginDialog
+from .tabs.feedWindow import FeedWindow, FeedListMixin
+from .tabs.notificationsWindow import NotificationsWindow
+from .tabs.listsWindow import ListsWindow, ListTabWindow
+from .tabs.exploreWindow import ExploreWindow
+from .tabs.peopleWindow import PeopleWindow
+from .tabs.feedTabs import UserListTabWindow, UserTimelineTabWindow, FeedPreviewTabWindow, SavedWindow, LikesWindow
+from .tabs.postTabs import ThreadTabWindow, QuotesTabWindow
+from .shell.mainWindow import MainWindow
+from .tabs.chatWindow import ChatWindow, ConvoTabWindow
+from .shell.compose import ComposeDialog
+from .shell import tray
+from .shell import autoread
+from .base import keymap
 
 keymap.configure(lambda: db.get_ui_state("keymap"), lambda text: db.set_ui_state("keymap", text))
 

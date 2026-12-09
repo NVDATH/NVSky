@@ -41,11 +41,11 @@ import gui.nvdaControls
 import ui as nvdaUi
 from logHandler import log
 
-from . import client
-from . import clientPrefs
-from . import db
-from . import jetstream
-from . import uiutil
+from .bsky import client
+from .bsky import clientPrefs
+from .base import db
+from .bsky import jetstream
+from .base import uiutil
 
 try:
     import websockets
@@ -611,7 +611,7 @@ def _probe_typed_calls(rep):
 
 
 def _probe_soundpack(rep):
-    from . import soundpack
+    from .base import soundpack
     packs = soundpack.list_packs()
     if not packs:
         return "no sound pack folders"
@@ -642,7 +642,7 @@ def _probe_account_cycle(rep):
 def _probe_bg_selection(rep):
     import datetime
     import math
-    from . import bgsync
+    from .bsky import bgsync
     utc = datetime.timezone.utc
     now = datetime.datetime(2026, 1, 1, 12, 0, tzinfo=utc)
     ago = lambda minutes: (now - datetime.timedelta(minutes=minutes)).isoformat()
@@ -1266,8 +1266,8 @@ def _raises(exception, func, *args):
 
 
 def _probe_template_engine(rep):
-    from . import rowFormat as r
-    from . import tabSpecs
+    from .base import rowFormat as r
+    from .tabs import tabSpecs
     values = {
         "user": "Alice", "message": "Thanks, will do!", "text": "Thanks, will do!", "when": "5 minutes ago",
         "replyto": "", "embed": "", "reposts": "2",
@@ -1336,8 +1336,8 @@ def _probe_template_engine(rep):
 
 
 def _probe_post_filter(rep):
-    from . import postFilter
-    from . import tabSpecs
+    from .posts import postFilter
+    from .tabs import tabSpecs
     J = json.dumps
 
     def post(**fields):
@@ -1380,7 +1380,7 @@ def _probe_post_filter(rep):
 
 
 def _probe_sound_events(rep):
-    from . import postText
+    from .posts import postText
     J = json.dumps
 
     def events(embed):
@@ -1406,6 +1406,33 @@ def _probe_sound_events(rep):
     return _summarize(results, rep.verbose)
 
 
+def _probe_video_length(rep):
+    from .bsky import attachments
+    from .posts import postText
+    J = json.dumps
+    results = []
+    case = lambda label, func: _add_case(results, label, func)
+    case("seconds are written as m:ss and h:mm:ss", lambda: [postText._format_duration(s) for s in (7, 62, 3723, 0, None, "x")]
+         == ["0:07", "1:02", "1:02:03", "", "", ""])
+    case("a playlist is added up from its EXTINF lines", lambda: attachments._playlist_seconds(
+        ["#EXTM3U", "#EXTINF:2.5,", "a.ts", "#EXTINF:4.5,", "b.ts", "#EXT-X-ENDLIST"]) == 7.0)
+    case("a video with a length says it", lambda: postText._describe_embed(
+        J({"$type": "app.bsky.embed.video", "video_duration": 7})) == "Video (0:07)")
+    case("a video with a length and a description says both", lambda: postText._describe_embed(
+        J({"$type": "app.bsky.embed.video", "video_duration": 62, "video_alt": "A cat"})) == "Video (1:02): A cat")
+    case("a video without a length is as before", lambda: postText._describe_embed(
+        J({"$type": "app.bsky.embed.video"})) == "Video")
+    case("a quote with a video and a length says it", lambda: postText._describe_embed(
+        J({"$type": "app.bsky.embed.recordWithMedia", "video_url": "u", "video_duration": 7})) == "Quote + video (0:07)")
+    posts = [{"uri": "a", "embed_json": J({"video_url": "https://v/1"})}, {"uri": "b", "embed_json": J({"video_url": "https://v/2", "video_duration": 5})},
+             {"uri": "c", "embed_json": None}]
+    postText._DURATION_TRIED.clear()
+    case("only a video without a length is asked for, and once", lambda: postText._videos_needing_duration(posts) == [("a", "https://v/1")]
+         and postText._videos_needing_duration(posts) == [])
+    postText._DURATION_TRIED.clear()
+    return _summarize(results, rep.verbose)
+
+
 def run_probe(options):
     rep = _Report(options)
     rep.add("NVSky diagnostics report " + time.strftime("%Y-%m-%d %H:%M:%S"))
@@ -1422,6 +1449,7 @@ def run_probe(options):
     rep.step("Row template engine and tab columns", _probe_template_engine, confirmed=True)
     rep.step("Post filter kinds", _probe_post_filter, confirmed=True)
     rep.step("Sounds of an embed", _probe_sound_events, confirmed=True)
+    rep.step("Video length", _probe_video_length, confirmed=True)
     rep.step("Sound pack coverage", _probe_soundpack)
 
     account = db.get_active_account()

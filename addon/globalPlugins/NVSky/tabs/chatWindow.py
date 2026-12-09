@@ -1,0 +1,2343 @@
+"""
+Chat (DM) tab for NVSky.
+
+Chat has two levels (conversations -> messages) and its own send/
+mark-read/mute actions, so it doesn't use FeedListMixin/ItemActionMixin.
+
+- _ChatMessagePanelMixin owns everything that only needs "the currently
+  displayed conversation's messages" (self._currentConvoId): reactions,
+  Alt+number, Space-jump-to-unread, reply/copy/delete, emoji picker,
+  sending, shared Check-for-updates bits.
+- ChatWindow: the one permanent tab (conversation tree + message list +
+  compose box) and the per-conversation actions (accept/decline/mute/
+  leave/mark read/group management).
+- ConvoTabWindow: one conversation popped out into a removable tab.
+
+Design rules:
+- Selecting a conversation is instant: messages come from the local
+  cache only. F5/Ctrl+F5 sync the list and every conversation's messages.
+- Message is_read is re-derived from the server's per-conversation
+  unread_count on every sync (db.reconcile_message_read_state); reads
+  are pushed back in the background (client.mark_message_read).
+
+Some chat.bsky.* endpoints (see client.py) are still marked LOW
+CONFIDENCE. An account that never opened Chat in the official app may
+not have DMs enabled server-side yet (see client.get_chat_client).
+"""
+import json
+import webbrowser
+
+import traceback
+
+import wx
+
+import gui
+import ui as nvdaUi
+from logHandler import log
+
+from ..bsky import client
+from ..base import db
+from .feedWindow import RemovableTabMixin, TabProfileMixin
+from ..posts.postText import _announce_now, _post_web_url
+from .chatDialogs import JoinRequestsDialog, InviteLinkDialog, ManageGroupMembersDialog
+from ..base import rowFormat
+from . import tabSpecs
+from ..base import timeutils
+from ..base import uiutil
+from ..base import soundpack
+from ..base import keymap
+
+# The DM length limit isn't documented; 1000 is an estimate.
+CHAT_MESSAGE_MAX_LENGTH = 1000
+
+# Characters in the "Message" column before spilling into "Message (more)".
+# Kept under the ~511-char native ListCtrl cell limit with a margin (astral
+# emoji count double on Windows). NVDA reads both columns of a row anyway.
+MESSAGE_COLUMN_SPLIT_THRESHOLD = 450
+
+
+CHAT_FILTER_CHOICES = [
+    # Translators: Chat conversation filter choice: every conversation.
+    ("all", _("All")),
+    # Translators: Chat conversation filter choice: conversations with unread messages.
+    ("unread", _("Unread")),
+    # Translators: Chat conversation filter choice: one-to-one conversations.
+    ("direct", _("Direct")),
+    # Translators: Chat conversation filter choice: group conversations.
+    ("groups", _("Groups")),
+    # Translators: Chat conversation filter choice: message requests not accepted yet.
+    ("requests", _("Requests")),
+]
+
+
+def _split_for_columns(text):
+    return client.split_at_grapheme_boundary(text, MESSAGE_COLUMN_SPLIT_THRESHOLD)
+
+
+def _format_time(value):
+    mode, pattern = timeutils.current_mode_and_pattern(db)
+    return timeutils.format_timestamp(value, mode=mode, custom_pattern=pattern)
+
+
+def _focused_list_index(listCtrl):
+    # wx.ListCtrl has no EVT_LIST_ITEM_MENU (unlike TreeCtrl's
+    # EVT_TREE_ITEM_MENU) -- EVT_CONTEXT_MENU covers both right-click
+    # and the keyboard Menu/Shift+F10 key, but doesn't hand back which
+    # row triggered it, so find the currently focused one directly.
+    for i in range(listCtrl.GetItemCount()):
+        if listCtrl.GetItemState(i, wx.LIST_STATE_FOCUSED):
+            return i
+    return -1
+
+
+def _describe_reactions(reactions_json) -> str:
+    if not reactions_json:
+        return ""
+    try:
+        reactions = json.loads(reactions_json)
+    except (ValueError, TypeError):
+        return ""
+    if not reactions:
+        return ""
+    counts = {}
+    for r in reactions:
+        value = r.get("value", "")
+        counts[value] = counts.get(value, 0) + 1
+    return " ".join(f"{emoji}x{n}" if n > 1 else emoji for emoji, n in counts.items())
+
+
+def _describe_message_embed(embed_json) -> str:
+    if not embed_json:
+        return ""
+    try:
+        embed = json.loads(embed_json)
+    except (ValueError, TypeError):
+        return ""
+    quotedText = embed.get("quoted_text")
+    quotedHandle = embed.get("quoted_author_handle")
+    if quotedHandle and quotedText:
+        # Translators: Description of a shared-post embed in a chat message. First {} is the handle, second {} is the post text.
+        return _("Shared post from @{}: {}").format(quotedHandle, quotedText)
+    if quotedHandle:
+        # Translators: Description of a shared-post embed with no post text available. {} is the handle.
+        return _("Shared post from @{}").format(quotedHandle)
+    if quotedText:
+        # Translators: Description of a shared-post embed with no author handle available. {} is the post text.
+        return _("Shared post: {}").format(quotedText)
+    # Translators: Description of a shared-post embed with neither handle nor text available.
+    return _("Shared post")
+
+
+def _common_emoji():
+    # Deferred into a function (not a module-level constant) so _()
+    # calls happen at emoji-picker-open time, not at import time --
+    # keeps this consistent with every other translated string in the
+    # add-on, which are all evaluated lazily inside functions/methods.
+    return [
+        # Translators: Emoji picker entry.
+        ("\U0001F600", _("Grinning face")),
+        # Translators: Emoji picker entry.
+        ("\U0001F602", _("Face with tears of joy")),
+        # Translators: Emoji picker entry.
+        ("\U0001F60A", _("Smiling face")),
+        # Translators: Emoji picker entry.
+        ("\U0001F60D", _("Heart eyes")),
+        # Translators: Emoji picker entry.
+        ("\U0001F622", _("Crying face")),
+        # Translators: Emoji picker entry.
+        ("\U0001F62E", _("Surprised face")),
+        # Translators: Emoji picker entry.
+        ("\U0001F621", _("Angry face")),
+        # Translators: Emoji picker entry.
+        ("\U0001F44D", _("Thumbs up")),
+        # Translators: Emoji picker entry.
+        ("\U0001F44E", _("Thumbs down")),
+        # Translators: Emoji picker entry.
+        ("\U0001F64F", _("Folded hands")),
+        # Translators: Emoji picker entry.
+        ("\U0001F44F", _("Clapping hands")),
+        # Translators: Emoji picker entry.
+        ("\U0001F389", _("Party popper")),
+        # Translators: Emoji picker entry.
+        ("\u2764\uFE0F", _("Red heart")),
+        # Translators: Emoji picker entry.
+        ("\U0001F525", _("Fire")),
+        # Translators: Emoji picker entry.
+        ("\U0001F4AF", _("Hundred points")),
+        # Translators: Emoji picker entry.
+        ("\U0001F634", _("Sleeping face")),
+    ]
+
+
+def _pick_emoji(parent, title):
+    # A real picker instead of a blank text box -- wx.SingleChoiceDialog
+    # is a plain listbox under the hood, so it's fully keyboard/NVDA
+    # navigable (arrows to browse, each item read as "emoji + name").
+    # "Custom..." falls back to typing/pasting (e.g. from the Windows
+    # emoji panel, Win+.) for anything not in the curated list.
+    commonEmoji = _common_emoji()
+    # Translators: Entry in the emoji picker for typing/pasting a custom emoji.
+    choices = [f"{emoji} {label}" for emoji, label in commonEmoji] + [_("Custom...")]
+    # Translators: Prompt in the emoji picker dialog.
+    dlg = wx.SingleChoiceDialog(parent, _("Choose an emoji:"), title, choices)
+    result = None
+    if dlg.ShowModal() == wx.ID_OK:
+        index = dlg.GetSelection()
+        if index == len(commonEmoji):
+            # Translators: Prompt for typing/pasting a custom emoji.
+            entryDlg = wx.TextEntryDialog(parent, _("Type or paste one emoji:"), title)
+            if entryDlg.ShowModal() == wx.ID_OK:
+                result = entryDlg.GetValue().strip()
+            entryDlg.Destroy()
+        else:
+            result = commonEmoji[index][0]
+    dlg.Destroy()
+    return result
+
+
+def _show_message_dialog(parent, title, text):
+    # Read-only, scrollable full text: bypasses the ListCtrl's cell limit of about 511 characters.
+    dlg = wx.Dialog(parent, title=title, size=(500, 350))
+    sizer = wx.BoxSizer(wx.VERTICAL)
+    textCtrl = wx.TextCtrl(dlg, value=text, style=wx.TE_MULTILINE | wx.TE_READONLY)
+    sizer.Add(textCtrl, proportion=1, flag=wx.EXPAND | wx.ALL, border=10)
+    # Translators: Button to close the full-message-text dialog.
+    closeBtn = wx.Button(dlg, id=wx.ID_CLOSE, label=_("&Close"))
+    sizer.Add(closeBtn, flag=wx.ALIGN_RIGHT | wx.RIGHT | wx.BOTTOM, border=10)
+    dlg.SetSizer(sizer)
+    dlg.CentreOnScreen()
+
+    def onCharHook(evt):
+        if evt.GetKeyCode() == wx.WXK_ESCAPE:
+            dlg.EndModal(wx.ID_CLOSE)
+            return
+        evt.Skip()
+
+    closeBtn.Bind(wx.EVT_BUTTON, lambda e: dlg.EndModal(wx.ID_CLOSE))
+    dlg.Bind(wx.EVT_CHAR_HOOK, onCharHook)
+    textCtrl.SetFocus()
+    dlg.ShowModal()
+    dlg.Destroy()
+
+
+class _ChatMessagePanelMixin(TabProfileMixin):
+    """
+    Shared behavior for anything that displays "the currently selected
+    conversation's" message list -- ChatWindow's message pane and
+    ConvoTabWindow both mix this in.
+
+    A host class must, before user interaction starts, set:
+      self._account            -- account dict or None
+      self._currentConvoId     -- str, the conversation this pane shows
+      self._replyToMessageId   -- None initially
+      self._jumpBackMessageId  -- None initially
+      self._suppressFocusEvents -- False initially
+    and create these widgets on itself:
+      self.messageList, self.composeText, self.emojiButton,
+      self.sendButton, self.charCountLabel, self.replyingToLabel,
+      self.cancelReplyButton, self.statusBar
+    and implement these hooks:
+      self._afterMessageRead(convoId)     -- refresh whatever unread
+                                              indicator this host shows
+      self._reloadMessagesIfCurrent(convoId) -- re-render from the DB,
+                                              only if convoId is still
+                                              what's on screen
+    """
+
+    TEMPLATE_KIND = "message"
+
+    def _messageTemplate(self):
+        return tabSpecs.effective_template(self._getProfile(), "message")
+
+    def _buildMessageListColumns(self):
+        template = self._messageTemplate()
+        self._messageColumnsTemplate = template
+        headers = tabSpecs.column_headers(template, "message")
+        widths = tabSpecs.column_widths(template, "message")
+        for index, (header, width) in enumerate(zip(headers, widths)):
+            self.messageList.InsertColumn(index, header, width=width)
+
+    def _replyPreviewText(self, message):
+        text = message.get("reply_to_text")
+        if not text and message.get("reply_to_message_id"):
+            original = next(
+                (m for m in getattr(self, "_currentMessages", []) if m.get("message_id") == message["reply_to_message_id"]),
+                None,
+            )
+            text = original.get("text") if original else ""
+        return uiutil.single_line(text or "")[:30]
+
+    def _messageValues(self, message, split=True):
+        """Variable values of one message. split=False keeps a long message whole (for speaking and copying)."""
+        text = uiutil.single_line(self._messageDisplayText(message))
+        main, more = _split_for_columns(text) if split else (text, "")
+        return {
+            "reactions": _describe_reactions(message.get("reactions_json")),
+            "from": self._messageFromLabel(message),
+            "message": main,
+            "more": more,
+            "text": uiutil.single_line(message.get("text") or ""),
+            "replyto": self._replyPreviewText(message),
+            "shared": _describe_message_embed(message.get("embed_json")),
+            # Translators: Placeholder shown for a message still being sent.
+            "when": _format_time(message["sent_at"]) if message.get("sent_at") else _("Sending..."),
+        }
+
+    def _messageCells(self, message):
+        return rowFormat.render_cells(self._messageTemplate(), self._messageValues(message))
+
+    def _setMessageRow(self, index, message, insert=False):
+        cells = self._messageCells(message)
+        if insert:
+            self.messageList.InsertItem(index, cells[0])
+        else:
+            self.messageList.SetItem(index, 0, cells[0])
+        for column in range(1, len(cells)):
+            self.messageList.SetItem(index, column, cells[column])
+
+    def _focusedMessageValues(self):
+        messages = getattr(self, "_currentMessages", [])
+        index = _focused_list_index(self.messageList)
+        if 0 <= index < len(messages) and messages[index].get("message_id"):
+            return self._messageValues(messages[index], split=False)
+        return None
+
+    def _applyMessageTemplateColumns(self):
+        if self._messageTemplate() == getattr(self, "_messageColumnsTemplate", None):
+            return
+        self.messageList.Freeze()
+        try:
+            self.messageList.DeleteAllColumns()
+            self._buildMessageListColumns()
+        finally:
+            self.messageList.Thaw()
+
+    def applyTabEdit(self, profile):
+        if not self._storeTemplate(profile, "message"):
+            return
+        self._applyMessageTemplateColumns()
+        self._reloadMessagesIfCurrent(self._currentConvoId)
+        # Translators: Announced after the row template of a tab was changed.
+        _announce_now(_("Row template applied."))
+
+    def _notifyConvoChanged(self, convoId):
+        # Cross-tab live sync: every OTHER open panel showing this
+        # conversation re-reads the (already fresh) local DB. Covers only
+        # locally-taken actions; a full sync that finds new messages for a
+        # convo open elsewhere is not propagated.
+        mainWindow = self.GetTopLevelParent()
+        notify = getattr(mainWindow, "notifyConvoChanged", None)
+        if notify:
+            notify(convoId, sourcePanel=self)
+
+    # ---------------- read tracking ----------------
+
+    def onMessageFocused(self, evt):
+        if self._suppressFocusEvents:
+            evt.Skip()
+            return
+        index = evt.GetIndex()
+        messages = getattr(self, "_currentMessages", [])
+        convoId = self._currentConvoId
+        if self._account and convoId and 0 <= index < len(messages):
+            message = messages[index]
+            messageId = message.get("message_id")
+            # tempMessage placeholders (optimistic send, see onSend)
+            # have no message_id yet -- nothing to mark until the
+            # resync swaps it for the real, DB-backed row.
+            if messageId and not message.get("is_read"):
+                db.mark_message_read(self._account["id"], convoId, messageId)
+                message["is_read"] = 1
+                self._afterMessageRead(convoId)
+                self._pushMessageReadToServer(convoId, messageId)
+        evt.Skip()
+
+    def _focusNextUnreadMessage(self):
+        # Marks read explicitly: EVT_LIST_ITEM_FOCUSED doesn't fire when the
+        # focused index doesn't change (e.g. the newest message on open).
+        messages = getattr(self, "_currentMessages", [])
+        # Always scan OLDEST-unread-first, whatever the display sort order.
+        newestFirst = getattr(self, "_messagesNewestFirst", False)
+        indices = range(len(messages) - 1, -1, -1) if newestFirst else range(len(messages))
+        for i in indices:
+            message = messages[i]
+            if message.get("message_id") and not message.get("is_read"):
+                if uiutil.move_focus_and_check_announce(self.messageList, i):
+                    nvdaUi.message(self._messageRowText(i))
+                convoId = self._currentConvoId
+                if self._account and convoId:
+                    db.mark_message_read(self._account["id"], convoId, message["message_id"])
+                    message["is_read"] = 1
+                    self._afterMessageRead(convoId)
+                    self._pushMessageReadToServer(convoId, message["message_id"])
+                return
+        soundpack.play("boundary")
+        # Translators: Announced when there are no unread chat messages to jump to.
+        nvdaUi.message(_("No unread messages."))
+
+    def _pushMessageReadToServer(self, convoId, messageId):
+        # Silent background push so the server matches the local DB.
+        def worker():
+            try:
+                atprotoClient = client.get_client_for_active_account()
+                client.mark_message_read(atprotoClient, convoId, messageId)
+                # Keep convos.unread_count in step, or the next sync's
+                # reconcile would undo this local read progress.
+                if self._account:
+                    remaining = db.get_unread_message_count(self._account["id"], convoId)
+                    db.set_convo_unread_count(self._account["id"], convoId, remaining)
+            except Exception as e:
+                log.error(f"NVSky: background mark-message-read failed: {e}")
+
+        uiutil.start_worker(worker, progress=False)
+
+    def _announceNthNewestMessage(self, n: int):
+        # _currentMessages follows the on-screen sort order, so the index
+        # flips with it. Speaks from the message dicts, not GetItemText
+        # (capped at ~511 chars).
+        messages = getattr(self, "_currentMessages", [])
+        newestFirst = getattr(self, "_messagesNewestFirst", False)
+        index = (n - 1) if newestFirst else (len(messages) - n)
+        if not (0 <= index < len(messages)):
+            # Translators: Announced when Alt+number is pressed for a message index that doesn't exist. {} is the number.
+            nvdaUi.message(_("No message {}.").format(n))
+            return
+        message = messages[index]
+        # Marked read explicitly below: onMessageFocused may not fire.
+        if uiutil.move_focus_and_check_announce(self.messageList, index):
+            nvdaUi.message(self._messageRowText(index))
+        messageId = message.get("message_id")
+        convoId = self._currentConvoId
+        if self._account and convoId and messageId and not message.get("is_read"):
+            db.mark_message_read(self._account["id"], convoId, messageId)
+            message["is_read"] = 1
+            self._afterMessageRead(convoId)
+            self._pushMessageReadToServer(convoId, messageId)
+
+    def _messageRowText(self, index):
+        messages = getattr(self, "_currentMessages", [])
+        if not (0 <= index < len(messages)):
+            return ""
+        message = messages[index]
+        cells = rowFormat.render_cells(self._messageTemplate(), self._messageValues(message, split=False))
+        return ", ".join(c for c in cells if c)
+
+    def _copyFocusedMessageRow(self):
+        text = self._messageRowText(_focused_list_index(self.messageList))
+        if text:
+            uiutil.copy_text_to_clipboard(text)
+
+    # ---------------- reply navigation ----------------
+
+    def _jumpToRepliedMessage(self):
+        index = _focused_list_index(self.messageList)
+        if index == -1:
+            return
+        messages = self._currentMessages
+        if index >= len(messages):
+            return
+        replyToId = messages[index].get("reply_to_message_id")
+        if not replyToId:
+            # Translators: Announced when Left-arrow jump-to-reply-target is pressed on a non-reply message.
+            nvdaUi.message(_("This message isn't a reply."))
+            return
+        for i, m in enumerate(messages):
+            if m["message_id"] == replyToId:
+                self._jumpBackMessageId = messages[index]["message_id"]
+                self.messageList.Focus(i)
+                self.messageList.Select(i)
+                self.messageList.EnsureVisible(i)
+                # Translators: Announced after jumping to the original message a reply refers to.
+                nvdaUi.message(_("Jumped to original message."))
+                return
+        # Translators: Announced when the original message a reply refers to isn't currently loaded.
+        nvdaUi.message(_("Original message isn't loaded in this view."))
+
+    def _jumpBackToReply(self):
+        index = _focused_list_index(self.messageList)
+        if index == -1:
+            return
+        messages = self._currentMessages
+        if index >= len(messages):
+            return
+
+        if self._jumpBackMessageId is not None:
+            targetId = self._jumpBackMessageId
+            self._jumpBackMessageId = None
+        else:
+            currentId = messages[index]["message_id"]
+            targetId = next(
+                (m["message_id"] for m in messages if m.get("reply_to_message_id") == currentId), None
+            )
+            if targetId is None:
+                # Translators: Announced when Right-arrow jump-forward-to-reply is pressed and no reply exists.
+                nvdaUi.message(_("No reply to this message found."))
+                return
+
+        for i, m in enumerate(messages):
+            if m["message_id"] == targetId:
+                self.messageList.Focus(i)
+                self.messageList.Select(i)
+                self.messageList.EnsureVisible(i)
+                # Translators: Announced after jumping forward to a reply.
+                nvdaUi.message(_("Jumped forward."))
+                return
+
+    # ---------------- message-level actions ----------------
+
+    def _startReply(self, message):
+        self._replyToMessageId = message["message_id"]
+        preview = (message.get("text") or "")[:40]
+        # Translators: Label shown above the compose box while replying to a message. {} is a preview of that message.
+        replyingLabel = _("Replying to: {}").format(preview)
+        self.replyingToLabel.SetLabel(replyingLabel)
+        self.replyingToLabel.Show()
+        self.cancelReplyButton.Show()
+        self.Layout()
+        self.composeText.SetFocus()
+        nvdaUi.message(replyingLabel)
+
+    def onCancelReply(self, evt):
+        if self._replyToMessageId is None:
+            return
+        self._replyToMessageId = None
+        self.replyingToLabel.Hide()
+        self.cancelReplyButton.Hide()
+        self.Layout()
+        # Translators: Announced after canceling a reply-in-progress.
+        nvdaUi.message(_("Reply canceled."))
+
+    def _copyMessageText(self, message):
+        if wx.TheClipboard.Open():
+            wx.TheClipboard.SetData(wx.TextDataObject(message.get("text", "")))
+            wx.TheClipboard.Close()
+        # Translators: Announced after copying a chat message's text to the clipboard.
+        nvdaUi.message(_("Message text copied to clipboard."))
+
+    def _showFullMessage(self, message):
+        fromLabel = self._messageFromLabel(message)
+        text = self._messageDisplayText(message)
+        # Translators: Title of the full-message-text dialog. {} is who sent the message.
+        _show_message_dialog(self, _("Message from {}").format(fromLabel), text)
+
+    def _sharedPostUrl(self, message):
+        try:
+            embed = json.loads(message.get("embed_json") or "{}")
+        except (ValueError, TypeError):
+            return ""
+        uri = embed.get("quoted_uri") if isinstance(embed, dict) else None
+        if not uri:
+            return ""
+        return _post_web_url(uri, embed.get("quoted_author_handle") or uri.replace("at://", "").split("/")[0])
+
+    def _openSharedPost(self, message):
+        url = self._sharedPostUrl(message)
+        if not url:
+            # Translators: Announced when a chat message has no shared post to open.
+            nvdaUi.message(_("This message has no shared post."))
+            return
+        # Translators: Announced when the post shared in a chat message is opened on bsky.app in the browser.
+        _announce_now(_("Opening the shared post in the browser."))
+        webbrowser.open(url)
+
+    def onLoadOlderMessages(self):
+        convoId = self._currentConvoId
+        if not convoId or self._account is None:
+            # Translators: Announced when F5 is pressed with no conversation selected.
+            nvdaUi.message(_("Select a conversation first."))
+            return
+        if getattr(self, "_loadingOlder", False):
+            # Translators: Announced when older messages are asked for while they are already loading.
+            nvdaUi.message(_("Already loading older messages, please wait..."))
+            return
+        self._loadingOlder = True
+        # Translators: Announced while older messages of a conversation are fetched.
+        nvdaUi.message(_("Loading older messages, please wait..."))
+        soundpack.start_progress()
+        accountId = self._account["id"]
+
+        def worker():
+            try:
+                atprotoClient = client.get_client_for_active_account()
+                count = client.sync_older_messages(atprotoClient, accountId, convoId)
+                error = None
+            except Exception as e:
+                count = 0
+                error = str(e)
+            wx.CallAfter(self._onLoadOlderDone, convoId, count, error)
+
+        uiutil.start_worker(worker, progress=False)
+
+    @uiutil.safe_ui_callback
+    def _onLoadOlderDone(self, convoId, count, error):
+        self._loadingOlder = False
+        soundpack.stop_progress()
+        if error:
+            log.error(f"NVSky: loading older messages failed: {error}")
+            soundpack.play("error")
+            # Translators: Announced when fetching older messages fails. {} is the error message.
+            nvdaUi.message(_("Could not load older messages: {}").format(error))
+            return
+        if count <= 0:
+            soundpack.play("boundary")
+            # Translators: Announced when a conversation has no older messages to load.
+            nvdaUi.message(_("No older messages."))
+            return
+        self._reloadMessagesIfCurrent(convoId)
+        self._notifyConvoChanged(convoId)
+        # Translators: Announced after older messages were loaded. {} is how many.
+        nvdaUi.message(_("{} older messages loaded.").format(count))
+
+    def _deleteMessageForSelf(self, message):
+        convoId = self._currentConvoId
+        messageId = message["message_id"]
+
+        # Optimistic: remove locally right away instead of waiting on
+        # the network round trip, matching this file's reaction/
+        # mark-read convention. Rolled back (re-inserted) on failure.
+        if self._account:
+            db.delete_message(self._account["id"], convoId, messageId)
+        self._reloadMessagesIfCurrent(convoId)
+        self._notifyConvoChanged(convoId)
+        soundpack.play("delete")
+        # Translators: Announced after successfully deleting a chat message.
+        nvdaUi.message(_("Message deleted."))
+
+        def worker():
+            try:
+                atprotoClient = client.get_client_for_active_account()
+                client.delete_message_for_self(atprotoClient, convoId, messageId)
+                error = None
+            except Exception as e:
+                error = str(e)
+            wx.CallAfter(self._onDeleteMessageDone, convoId, message, error)
+
+        uiutil.start_worker(worker, progress=False)
+
+    @uiutil.safe_ui_callback
+    def _onDeleteMessageDone(self, convoId, message, error):
+        if not error:
+            return
+        log.error(f"NVSky: delete message failed: {error}")
+        soundpack.play("error")
+        # Roll back -- the server never actually deleted it. `message`
+        # still carries every column upsert_message needs, since it
+        # came straight from db.get_messages_for_convo.
+        if self._account:
+            db.upsert_message(message)
+        # Translators: Announced when deleting a chat message fails. {} is the error message.
+        nvdaUi.message(_("Could not delete message: {}").format(error))
+        self._reloadMessagesIfCurrent(convoId)
+        self._notifyConvoChanged(convoId)
+
+    # ---------------- reactions ----------------
+
+    def _applyReactionsLocally(self, convoId, message, reactions, announcement):
+        # Optimistic: update the local DB and the on-screen row immediately.
+        reactionsJson = json.dumps(reactions)
+        message["reactions_json"] = reactionsJson
+        db.set_message_reactions(self._account["id"], convoId, message["message_id"], reactionsJson)
+        messages = getattr(self, "_currentMessages", [])
+        for i, m in enumerate(messages):
+            if m.get("message_id") == message.get("message_id"):
+                self._setMessageRow(i, message)
+                break
+        nvdaUi.message(announcement)
+        self._notifyConvoChanged(convoId)
+
+    def _reactToMessage(self, convoId, message):
+        messageId = message.get("message_id")
+        if not messageId:
+            # Translators: Announced when trying to react to a message that hasn't finished sending yet.
+            nvdaUi.message(_("This message hasn't finished sending yet."))
+            return
+        myDid = self._account["did"] if self._account else None
+        try:
+            existingReactions = json.loads(message.get("reactions_json") or "[]")
+        except (ValueError, TypeError):
+            existingReactions = []
+        myReaction = next((r for r in existingReactions if r.get("sender", {}).get("did") == myDid), None)
+
+        if myReaction:
+            emoji = myReaction.get("value", "")
+            # Translators: Confirmation prompt for removing your own reaction from a chat message. {} is the emoji.
+            question = _("Remove your {} reaction?").format(emoji)
+            # Translators: Title of the remove-reaction confirmation dialog.
+            if wx.MessageBox(question, _("Remove reaction"), wx.YES_NO | wx.ICON_QUESTION) != wx.YES:
+                return
+            newReactions = [r for r in existingReactions if r is not myReaction]
+            # Translators: Announced after removing your own reaction from a chat message. {} is the emoji.
+            self._applyReactionsLocally(convoId, message, newReactions, _("{} reaction removed.").format(emoji))
+
+            def worker():
+                try:
+                    atprotoClient = client.get_client_for_active_account()
+                    client.remove_reaction(atprotoClient, convoId, messageId, emoji)
+                    # Silent background reconcile -- picks up anyone
+                    # else's reactions too, but doesn't re-announce our
+                    # own result (already spoken above) or roll anything
+                    # back on its own; that only happens on real error,
+                    # see _onReactionDone.
+                    client.sync_convo_messages(atprotoClient, self._account["id"], convoId)
+                    error = None
+                except Exception as e:
+                    error = str(e)
+                wx.CallAfter(self._onReactionDone, convoId, message, existingReactions, error)
+
+            uiutil.start_worker(worker, progress=False)
+            return
+
+        # Translators: Title of the emoji picker when reacting to a message.
+        emoji = _pick_emoji(self, _("React to message"))
+        if emoji:
+            if client.count_graphemes(emoji) != 1:
+                # Translators: Announced when the entered custom reaction isn't exactly one emoji.
+                nvdaUi.message(_("Please pick or enter exactly one emoji."))
+                return
+            newReactions = existingReactions + [{"value": emoji, "sender": {"did": myDid}}]
+            # Translators: Announced after reacting to a chat message. {} is the emoji.
+            self._applyReactionsLocally(convoId, message, newReactions, _("Reacted with {}.").format(emoji))
+
+            def worker():
+                try:
+                    atprotoClient = client.get_client_for_active_account()
+                    client.add_reaction(atprotoClient, convoId, messageId, emoji)
+                    client.sync_convo_messages(atprotoClient, self._account["id"], convoId)
+                    error = None
+                except Exception as e:
+                    error = str(e)
+                wx.CallAfter(self._onReactionDone, convoId, message, existingReactions, error)
+
+            uiutil.start_worker(worker, progress=False)
+
+    @uiutil.safe_ui_callback
+    def _onReactionDone(self, convoId, message, previousReactions, error):
+        if error:
+            log.error(f"NVSky: reaction action failed: {error}")
+            # Roll back the optimistic update -- the server never
+            # actually applied it, so leaving the UI showing it would be
+            # a lie.
+            # Translators: Announced when reacting/removing a reaction fails. {} is the error message.
+            self._applyReactionsLocally(convoId, message, previousReactions, _("Reaction failed: {}").format(error))
+            return
+        # sync_convo_messages already landed the authoritative state
+        # (ours plus anyone else's) in the DB above -- just re-render in
+        # case something besides our own reaction also changed. No
+        # extra announcement -- the user already heard the result
+        # immediately when they took the action.
+        self._reloadMessagesIfCurrent(convoId)
+
+    def onInsertEmoji(self, evt):
+        if not self.composeText.IsShown():
+            return
+        # Translators: Title of the emoji picker when inserting an emoji into the compose box.
+        emoji = _pick_emoji(self, _("Insert emoji"))
+        if emoji:
+            self.composeText.WriteText(emoji)
+        self.composeText.SetFocus()
+
+    # ---------------- message context menu ----------------
+
+    def onMessageContextMenu(self, evt):
+        index = _focused_list_index(self.messageList)
+        if index == -1:
+            # Translators: Announced when opening the message context menu with no message focused.
+            nvdaUi.message(_("No message selected."))
+            return
+        convoId = self._currentConvoId
+        if not convoId:
+            return
+        messages = getattr(self, "_currentMessages", [])
+        if index >= len(messages):
+            return
+        message = messages[index]
+        if not message.get("message_id"):
+            # Translators: Announced when trying to reply, react, or delete a message that hasn't finished sending yet.
+            nvdaUi.message(_("This message hasn't finished sending yet."))
+            return
+
+        menu = wx.Menu()
+        # Translators: Context menu item to reply to a chat message.
+        replyItem = menu.Append(wx.ID_ANY, _("&Reply"))
+        # Translators: Context menu item to react to a chat message with an emoji.
+        reactItem = menu.Append(wx.ID_ANY, _("R&eact..."))
+        # Translators: Context menu item to copy a chat message's text.
+        copyItem = menu.Append(wx.ID_ANY, _("&Copy text"))
+        # Translators: Context menu item to load older messages of the conversation.
+        olderItem = menu.Append(wx.ID_ANY, _("&Load older messages"))
+        # Translators: Context menu item to view a chat message's full, unsplit text.
+        showItem = menu.Append(wx.ID_ANY, _("Sho&w message..."))
+        if self._sharedPostUrl(message):
+            # Translators: Context menu item to open the post shared in a chat message on bsky.app.
+            openSharedItem = menu.Append(wx.ID_ANY, _("&Open shared post"))
+            self.Bind(wx.EVT_MENU, lambda e: self._openSharedPost(message), openSharedItem)
+        # Translators: Context menu item to delete a chat message for yourself only.
+        deleteItem = menu.Append(wx.ID_ANY, _("&Delete for me..."))
+
+        self.Bind(wx.EVT_MENU, lambda e: self._startReply(message), replyItem)
+        self.Bind(wx.EVT_MENU, lambda e: self._reactToMessage(convoId, message), reactItem)
+        self.Bind(wx.EVT_MENU, lambda e: self._copyMessageText(message), copyItem)
+        self.Bind(wx.EVT_MENU, lambda e: self.onLoadOlderMessages(), olderItem)
+        self.Bind(wx.EVT_MENU, lambda e: self._showFullMessage(message), showItem)
+        self.Bind(wx.EVT_MENU, lambda e: self._deleteMessageForSelf(message), deleteItem)
+
+        self.PopupMenu(menu)
+        menu.Destroy()
+
+    # ---------------- composing / sending ----------------
+
+    def onComposeTextChanged(self, evt):
+        length = client.count_graphemes(self.composeText.GetValue())
+        self.charCountLabel.SetLabel(f"{length} / {CHAT_MESSAGE_MAX_LENGTH}" if length else "")
+        evt.Skip()
+
+    def onSend(self, evt):
+        if not self.composeText.IsShown():
+            return
+        text = self.composeText.GetValue().strip()
+        if not text:
+            return
+        length = client.count_graphemes(text)
+        if length > CHAT_MESSAGE_MAX_LENGTH:
+            soundpack.play("max_length")
+            # Translators: Announced when the composed message exceeds the length limit. First {} is the current length, second {} is the max.
+            nvdaUi.message(_("Message is too long ({}/{}).").format(length, CHAT_MESSAGE_MAX_LENGTH))
+            return
+        convoId = self._currentConvoId
+        if not convoId:
+            # Translators: Announced when trying to send a message with no conversation selected.
+            nvdaUi.message(_("Select a conversation first."))
+            return
+
+        self.composeText.SetValue("")
+        replyToMessageId = self._replyToMessageId
+        self._replyToMessageId = None
+        self.replyingToLabel.Hide()
+        self.cancelReplyButton.Hide()
+        self.Layout()
+
+        # Optimistic row; the real message_id only arrives via the silent
+        # resync below (send_message's echoed response can't be used).
+        newestFirst = getattr(self, "_messagesNewestFirst", False)
+        tempIndex = 0 if newestFirst else self.messageList.GetItemCount()
+        if not hasattr(self, "_currentMessages"):
+            self._currentMessages = []
+        # is_read=1: my own message (the resynced row gets it via reconcile too).
+        tempMessage = {
+            "message_id": None, "sender_did": self._account["did"], "text": text, "sent_at": None, "is_read": 1,
+        }
+        self._currentMessages.insert(0, tempMessage) if newestFirst else self._currentMessages.append(tempMessage)
+        self._setMessageRow(tempIndex, tempMessage, insert=True)
+        self.messageList.Focus(tempIndex)
+        self.messageList.Select(tempIndex)
+        self.messageList.EnsureVisible(tempIndex)
+        soundpack.play("send_message")
+        # Delayed so the confirmation doesn't land on the same instant as the keypress.
+        # Translators: Announced after sending a chat message.
+        wx.CallLater(250, nvdaUi.message, _("Message sent."))
+        # Return focus to the compose box (otherwise NVDA reads the Send button).
+        self.composeText.SetFocus()
+
+        def worker():
+            try:
+                atprotoClient = client.get_client_for_active_account()
+                client.send_message(atprotoClient, convoId, text, reply_to_message_id=replyToMessageId)
+            except Exception as e:
+                log.error(f"NVSky: send_message full traceback:\n{traceback.format_exc()}")
+                soundpack.play("error")
+                wx.CallAfter(self._onSendComplete, convoId, str(e))
+                return
+
+            # The send itself already succeeded -- from here on this is
+            # just swapping the temp row for the real, server-confirmed
+            # one, silently, whenever it happens to land. A failure here
+            # is NOT a failed send, just a stale local cache until the
+            # next F5/tab-switch.
+            try:
+                atprotoClient = client.get_client_for_active_account()
+                client.sync_convo_messages(atprotoClient, self._account["id"], convoId)
+            except Exception as e:
+                log.error(f"NVSky: post-send resync failed: {e}")
+                return
+
+            wx.CallAfter(self._onSendComplete, convoId, None)
+
+        uiutil.start_worker(worker, progress=False)
+
+    @uiutil.safe_ui_callback
+    def _onSendComplete(self, convoId, error):
+        if error:
+            # Translators: Announced when sending a chat message fails. {} is the error message.
+            nvdaUi.message(_("Could not send message: {}").format(error))
+        self._reloadMessagesIfCurrent(convoId)  # drops/swaps the optimistic row either way
+        if not error:
+            self._notifyConvoChanged(convoId)
+
+    # ---------------- keyboard shortcuts ----------------
+
+    def onCheckAllConvos(self):
+        # Shift+F5: sync EVERY conversation, with a generic summary message.
+        if self._account is None:
+            nvdaUi.message(_("No active account."))
+            return
+        # Translators: Announced when checking every conversation for updates (Shift+F5).
+        nvdaUi.message(_("Checking all chats for updates, please wait..."))
+        soundpack.start_progress()
+
+        def worker():
+            try:
+                atprotoClient = client.get_client_for_active_account()
+                client.sync_convos(atprotoClient, self._account["id"], self._account["did"])
+                error = None
+            except Exception as e:
+                error = str(e)
+            wx.CallAfter(self._onCheckAllConvosDone, error)
+
+        uiutil.start_worker(worker, progress=False)
+
+    @uiutil.safe_ui_callback
+    def _onCheckAllConvosDone(self, error):
+        soundpack.stop_progress()
+        if error:
+            log.error(f"NVSky: Chat sync failed: {error}")
+            soundpack.play("error")
+            # Translators: Announced when checking every conversation for updates fails. {} is the error message.
+            nvdaUi.message(_("Could not check all chats for updates: {}").format(error))
+            return
+        # Re-render the open conversation, then the conversation list (ChatWindow overrides
+        # _reloadConvoListIfAny; ConvoTabWindow has no list).
+        self._reloadMessagesIfCurrent(self._currentConvoId)
+        self._reloadConvoListIfAny()
+        # Translators: Announced after checking every conversation for updates.
+        nvdaUi.message(_("All chats checked."))
+
+    def _reloadConvoListIfAny(self):
+        pass
+
+    def _checkMessageListBoundaryBeforeKey(self, keyCode):
+        # Deterministic boundary check -- same reasoning as
+        # FeedListMixin._checkListBoundaryBeforeKey in feedWindow.py
+        # (comparing focus before/after via wx.CallAfter fired on every
+        # arrow press, not just real boundaries, since EVT_CHAR_HOOK's
+        # own callback ran before the native ListCtrl actually moved).
+        messages = getattr(self, "_currentMessages", [])
+        if not messages:
+            return
+        index = self.messageList.GetFocusedItem()
+        if index == -1:
+            return
+        if keyCode == wx.WXK_UP and index == 0:
+            soundpack.play("boundary")
+        elif keyCode == wx.WXK_DOWN and index == len(messages) - 1:
+            soundpack.play("boundary")
+
+    def runMessageShortcut(self, actionId):
+        index = _focused_list_index(self.messageList)
+        messages = getattr(self, "_currentMessages", [])
+        convoId = self._currentConvoId
+        if index == -1 or index >= len(messages) or not convoId:
+            # Translators: Announced when opening the message context menu with no message focused.
+            nvdaUi.message(_("No message selected."))
+            return
+        message = messages[index]
+        if not message.get("message_id"):
+            # Translators: Announced when trying to reply, react, or delete a message that hasn't finished sending yet.
+            nvdaUi.message(_("This message hasn't finished sending yet."))
+            return
+        if actionId == "message_reply":
+            self._startReply(message)
+        elif actionId == "message_react":
+            self._reactToMessage(convoId, message)
+        elif actionId == "message_copy":
+            self._copyMessageText(message)
+        elif actionId == "message_show":
+            self._showFullMessage(message)
+        elif actionId == "message_open_shared":
+            self._openSharedPost(message)
+        elif actionId == "message_delete":
+            self._deleteMessageForSelf(message)
+
+    def onCharHook(self, evt):
+        keyCode = evt.GetKeyCode()
+        inList = self.FindFocus() is self.messageList
+        if keyCode in (wx.WXK_UP, wx.WXK_DOWN) and not evt.HasAnyModifiers() and inList:
+            self._checkMessageListBoundaryBeforeKey(keyCode)
+        if keymap.matches(evt, "check_all"):
+            # Let this bubble up to MainWindow's checkAllOpenTabs (every open tab, not just Chat).
+            evt.Skip()
+            return
+        if keymap.matches(evt, "chat_check_all"):
+            self.onCheckAllConvos()
+            return
+        if keymap.matches(evt, "chat_load_older"):
+            self.onLoadOlderMessages()
+            return
+        if keymap.matches(evt, "check_updates"):
+            self.onRefreshSelectedConvo()
+            return
+        if keymap.matches(evt, "send"):
+            self.onSend(None)
+            return
+        if keymap.matches(evt, "copy_row") and inList:
+            self._copyFocusedMessageRow()
+            return
+        if keymap.matches(evt, "jump_row") and inList:
+            uiutil.jump_to_row(self, self.messageList, row_text=self._messageRowText)
+            return
+        if evt.AltDown() and ord("1") <= keyCode <= ord("9"):
+            self._announceNthNewestMessage(keyCode - ord("0"))
+            return
+        if keymap.matches(evt, "jump_to_replied") and inList:
+            self._jumpToRepliedMessage()
+            return
+        if keymap.matches(evt, "jump_to_reply") and inList:
+            self._jumpBackToReply()
+            return
+        if keymap.matches(evt, "next_unread_message") and inList:
+            self._focusNextUnreadMessage()
+            return
+        if inList:
+            actionId = keymap.match_group(evt, "message")
+            if actionId:
+                self.runMessageShortcut(actionId)
+                return
+        evt.Skip()
+
+
+class ChatWindow(_ChatMessagePanelMixin, wx.Panel):
+    # Translators: Permanent tab label for Chat.
+    TAB_NAME = _("Chat")
+    TAB_KEY = "chat"
+
+    def __init__(self, parent):
+        super().__init__(parent)
+
+        self._account = db.get_active_account()
+        self._convos = []
+        self._replyToMessageId = None
+        self._jumpBackMessageId = None
+        self._currentConvoId = None
+        self._suppressFocusEvents = False
+        self._suppressConvoSelectEvents = False
+        savedFilter = db.get_ui_state("chat_filter")
+        self._chatFilter = savedFilter if savedFilter in [key for key, _label in CHAT_FILTER_CHOICES] else "all"
+
+        sizer = wx.BoxSizer(wx.VERTICAL)
+
+        filterRow = wx.BoxSizer(wx.HORIZONTAL)
+        # Translators: Label of the conversation filter in the Chat tab.
+        filterLabel = wx.StaticText(self, label=_("&Filter:"))
+        self.filterChoice = wx.Choice(self, choices=[label for _key, label in CHAT_FILTER_CHOICES])
+        self.filterChoice.SetSelection([key for key, _label in CHAT_FILTER_CHOICES].index(self._chatFilter))
+        filterRow.Add(filterLabel, flag=wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, border=5)
+        filterRow.Add(self.filterChoice)
+        sizer.Add(filterRow, flag=wx.LEFT | wx.RIGHT | wx.TOP, border=10)
+
+        splitRow = wx.BoxSizer(wx.HORIZONTAL)
+
+        self.convoTree = wx.TreeCtrl(
+            self, style=wx.TR_HAS_BUTTONS | wx.TR_HIDE_ROOT | wx.TR_SINGLE | wx.TR_LINES_AT_ROOT
+        )
+        # Translators: Hidden root label of the conversation tree (used as its accessible name).
+        self._convoRoot = self.convoTree.AddRoot(_("Conversations"))
+        splitRow.Add(self.convoTree, proportion=1, flag=wx.EXPAND | wx.RIGHT, border=5)
+
+        self.messageList = wx.ListCtrl(self, style=wx.LC_REPORT)
+        self._buildMessageListColumns()
+        splitRow.Add(self.messageList, proportion=2, flag=wx.EXPAND)
+
+        # Explicit label -- otherwise NVDA guesses one from the nearest
+        # static text in tab order.
+        self.requestNotice = wx.StaticText(
+            self,
+            # Translators: Shown in place of the message list for an unaccepted chat request.
+            label=_("This is a message request. Accept it (see the conversation's menu) to view messages."),
+        )
+        self.requestNotice.Hide()
+        splitRow.Add(self.requestNotice, proportion=2, flag=wx.EXPAND)
+
+        sizer.Add(splitRow, proportion=1, flag=wx.EXPAND | wx.ALL, border=10)
+
+        composeRow = wx.BoxSizer(wx.HORIZONTAL)
+        # Translators: Label for the chat compose box.
+        self.composeLabel = wx.StaticText(self, label=_("&Message:"))
+        self.composeText = wx.TextCtrl(self, style=wx.TE_MULTILINE | wx.TE_PROCESS_ENTER, size=(-1, 60))
+        # Translators: Button to open the emoji picker for the compose box.
+        self.emojiButton = wx.Button(self, label=_("&Emoji..."))
+        # Translators: Button to send the composed chat message. The current shortcut is appended automatically.
+        self.sendButton = wx.Button(self, label=_("&Send") + keymap.hint("send"))
+        composeRow.Add(self.composeLabel, flag=wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, border=5)
+        composeRow.Add(self.composeText, proportion=1, flag=wx.EXPAND | wx.RIGHT, border=5)
+        composeRow.Add(self.emojiButton, flag=wx.RIGHT, border=5)
+        composeRow.Add(self.sendButton)
+        sizer.Add(composeRow, flag=wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, border=5)
+
+        self.charCountLabel = wx.StaticText(self, label="")
+        sizer.Add(self.charCountLabel, flag=wx.LEFT | wx.BOTTOM, border=10)
+
+        # Dedicated static widget: retexting composeLabel in place got read with stale tree focus.
+        self.lockNotice = wx.StaticText(
+            # Translators: Shown in place of the compose box for a locked group chat.
+            self, label=_("This group is locked -- no new messages can be sent."),
+        )
+        sizer.Add(self.lockNotice, flag=wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, border=10)
+        self.lockNotice.Hide()
+
+        # Dedicated always-visible buttons for a request conversation,
+        # not menu items -- swapped in for the compose row via
+        # _updateActionArea() (never both shown at once).
+        requestActionRow = wx.BoxSizer(wx.HORIZONTAL)
+        # Translators: Button to accept a chat message request.
+        self.acceptButton = wx.Button(self, label=_("&Accept"))
+        # Translators: Button to decline a chat message request.
+        self.declineButton = wx.Button(self, label=_("&Decline..."))
+        requestActionRow.Add(self.acceptButton, flag=wx.RIGHT, border=5)
+        requestActionRow.Add(self.declineButton)
+        sizer.Add(requestActionRow, flag=wx.LEFT | wx.RIGHT | wx.BOTTOM, border=10)
+
+        replyRow = wx.BoxSizer(wx.HORIZONTAL)
+        self.replyingToLabel = wx.StaticText(self, label="")
+        # Translators: Button to cancel an in-progress reply-to-message.
+        self.cancelReplyButton = wx.Button(self, label=_("&Cancel reply"))
+        replyRow.Add(self.replyingToLabel, proportion=1, flag=wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, border=5)
+        replyRow.Add(self.cancelReplyButton)
+        sizer.Add(replyRow, flag=wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, border=10)
+        self.replyingToLabel.Hide()
+        self.cancelReplyButton.Hide()
+
+        # Explicit accessible name -- otherwise NVDA can guess one from
+        # the nearest visible StaticText in tab order.
+        self.statusBar = wx.StatusBar(self)
+        # Translators: Accessible name of the Chat tab's status bar.
+        self.statusBar.SetName(_("Chat status"))
+        sizer.Add(self.statusBar, flag=wx.EXPAND)
+
+        self.SetSizer(sizer)
+
+        self.filterChoice.Bind(wx.EVT_CHOICE, self.onFilterChanged)
+        self.convoTree.Bind(wx.EVT_TREE_SEL_CHANGED, self.onConvoSelected)
+        self.convoTree.Bind(wx.EVT_TREE_ITEM_MENU, self.onConvoContextMenu)
+        self.messageList.Bind(wx.EVT_CONTEXT_MENU, self.onMessageContextMenu)
+        self.messageList.Bind(wx.EVT_LIST_ITEM_FOCUSED, self.onMessageFocused)
+        self.sendButton.Bind(wx.EVT_BUTTON, self.onSend)
+        self.emojiButton.Bind(wx.EVT_BUTTON, self.onInsertEmoji)
+        self.composeText.Bind(wx.EVT_TEXT, self.onComposeTextChanged)
+        self.acceptButton.Bind(wx.EVT_BUTTON, self.onAcceptButton)
+        self.declineButton.Bind(wx.EVT_BUTTON, self.onDeclineButton)
+        self.cancelReplyButton.Bind(wx.EVT_BUTTON, self.onCancelReply)
+        self.convoTree.Bind(wx.EVT_CHAR_HOOK, self.onConvoTreeCharHook)
+        self.Bind(wx.EVT_CHAR_HOOK, self.onCharHook)
+
+        self._updateTitle()
+        self._updateActionArea(None)
+        self._loadFromCache()
+        self._startTimeRefreshTimer()
+
+        if self._account is None:
+            # Translators: Announced when opening the Chat tab with no active account.
+            nvdaUi.message(_("No active account. Log in from Settings first."))
+
+    # ---------------- MainWindow integration hooks ----------------
+
+    def onTabActivated(self):
+        # Translators: Announced when switching to the Chat tab. {} is the tab name.
+        nvdaUi.message(_("{} tab").format(self.TAB_NAME))
+        # Local-only refresh (no network) -- picks up anything another
+        # tab wrote to the shared DB (e.g. a send from a popped-out
+        # ConvoTabWindow) since Chat was last shown, without an F5.
+        currentConvo = self._currentConvo()
+        self._loadFromCache()
+        if currentConvo:
+            self._selectConvoById(currentConvo["convo_id"])
+        self.convoTree.SetFocus()
+
+    def _startTimeRefreshTimer(self):
+        self._timeRefreshTimer = wx.Timer(self.messageList)
+        self.messageList.Bind(wx.EVT_TIMER, self._onTimeRefreshTick, self._timeRefreshTimer)
+        self._timeRefreshTimer.Start(60000)
+
+    def _onTimeRefreshTick(self, evt):
+        mode, _pattern = timeutils.current_mode_and_pattern(db)
+        if mode not in ("relative_24h", "relative_always"):
+            return
+        if not self.messageList.IsShownOnScreen():
+            return
+        columns = tabSpecs.time_columns(self._messageTemplate())
+        if not columns:
+            return
+        for i, message in enumerate(getattr(self, "_currentMessages", [])):
+            if message.get("sent_at"):  # skip the still-"Sending..." optimistic row
+                cells = self._messageCells(message)
+                for column in columns:
+                    if column < len(cells):
+                        self.messageList.SetItem(i, column, cells[column])
+
+    def _updateTitle(self):
+        # Same pattern as FeedListMixin._updateTitle in feedWindow.py --
+        # short tab label, full title only while this tab is active.
+        # Translators: Fallback account label in the window title when no account is active.
+        accountLabel = self._account["handle"] if self._account else _("no account")
+        notebook = self.GetParent()
+        index = notebook.FindPage(self)
+        if index != wx.NOT_FOUND:
+            notebook.SetPageText(index, self.TAB_NAME)
+            if index == notebook.GetSelection():
+                self.GetTopLevelParent().SetTitle(f"{self.TAB_NAME} - NVSky - {accountLabel}")
+
+    # ---------------- loading from local cache (instant, no network) ----------------
+
+    def _loadFromCache(self):
+        if getattr(self, "_reloadingConvos", False):
+            return
+        self._reloadingConvos = True
+        try:
+            previousConvoId = self._currentConvoId
+            self.convoTree.Freeze()
+            self._suppressConvoSelectEvents = True
+            try:
+                self.convoTree.DeleteAllItems()
+                # Translators: Hidden root label of the conversation tree (used as its accessible name).
+                self._convoRoot = self.convoTree.AddRoot(_("Conversations"))
+                allConvos = db.get_convos(self._account["id"]) if self._account else []
+                requests = [c for c in allConvos if c.get("status") == "request"]
+                accepted = [c for c in allConvos if c.get("status") != "request"]
+                self._convos = [c for c in requests + accepted if self._convoVisible(c)]
+                self._membersByConvo = {
+                    c["convo_id"]: db.get_convo_members(self._account["id"], c["convo_id"])
+                    for c in self._convos
+                } if self._account else {}
+                restoreItem = None
+                for convo in self._convos:
+                    item = self.convoTree.AppendItem(self._convoRoot, self._convoLabel(convo))
+                    self.convoTree.SetItemData(item, convo["convo_id"])
+                    if convo["convo_id"] == previousConvoId:
+                        restoreItem = item
+                self._updateStatusBar()
+            finally:
+                self._suppressConvoSelectEvents = False
+            if restoreItem is not None:
+                self.convoTree.SelectItem(restoreItem)
+            else:
+                firstItem, _cookie = self.convoTree.GetFirstChild(self._convoRoot)
+                if firstItem.IsOk():
+                    self.convoTree.SelectItem(firstItem)
+                else:
+                    self.messageList.DeleteAllItems()
+                    self._currentConvoId = None
+                    self._updateActionArea(None)
+            self.convoTree.Thaw()
+        finally:
+            self._reloadingConvos = False
+            
+    def _convoLabel(self, convo):
+        members = self._membersByConvo.get(convo["convo_id"], [])
+        name = db.describe_convo_from_members(convo, members)
+        # db.get_unread_message_count (synced via reconcile_message_read_state
+        # + client.mark_message_read) instead of convo["unread_count"] --
+        # that field only updates on a full resync or explicit mark-read.
+        unread = db.get_unread_message_count(self._account["id"], convo["convo_id"]) if self._account else 0
+        # Translators: Unread-count suffix on a conversation's tree label. {} is the count.
+        suffix = _(", {} unread").format(unread) if unread else ""
+        if convo.get("status") == "request":
+            # Translators: Tag for a not-yet-accepted chat request.
+            tags = [_("request")]
+        else:
+            tags = []
+            if convo.get("muted"):
+                # Translators: Tag for a muted conversation.
+                tags.append(_("muted"))
+            if convo.get("is_group"):
+                # Translators: Tag for a group conversation.
+                tags.append(_("group"))
+            if convo.get("locked"):
+                # Translators: Tag for a locked group conversation.
+                tags.append(_("locked"))
+            joinRequests = convo.get("unread_join_request_count", 0) if convo.get("is_admin") else 0
+            if joinRequests == 1:
+                # Translators: Tag for exactly one pending group join request.
+                tags.append(_("1 join request"))
+            elif joinRequests:
+                # Translators: Tag for pending group join requests. {} is the count.
+                tags.append(_("{} join requests").format(joinRequests))
+        # Translators: Wraps the tag list before a conversation name, e.g. "(group, locked) ". {} is the comma-joined tags.
+        prefix = _("({}) ").format(", ".join(tags)) if tags else ""
+        return f"{prefix}{name}{suffix}"
+
+    def _updateStatusBar(self):
+        totalUnread = db.get_total_unread_message_count(self._account["id"]) if self._account else 0
+        # Translators: Chat tab status bar text. First {} is unread count, second {} is conversation count.
+        self.statusBar.SetStatusText(_("Chat {} unread {} conversations").format(totalUnread, len(self._convos)))
+        from .. import refresh_tray
+        refresh_tray()
+
+    def _refreshConvoLabel(self, convoId):
+        # Updates just this one conversation's tree label + the overall
+        # status bar, in place -- so reading a message reflects
+        # immediately, without needing a full _loadFromCache() or a tab
+        # switch.
+        item, cookie = self.convoTree.GetFirstChild(self._convoRoot)
+        while item.IsOk():
+            if self.convoTree.GetItemData(item) == convoId:
+                convo = next((c for c in self._convos if c["convo_id"] == convoId), None)
+                if convo is not None:
+                    self.convoTree.SetItemText(item, self._convoLabel(convo))
+                break
+            item, cookie = self.convoTree.GetNextChild(self._convoRoot, cookie)
+        self._updateStatusBar()
+
+    def _afterMessageRead(self, convoId):
+        self._refreshConvoLabel(convoId)
+        self._notifyConvoChanged(convoId)
+
+    def _reloadMessagesIfCurrent(self, convoId):
+        convo = self._currentConvo()
+        if convo and convo["convo_id"] == convoId:
+            self._showMessages(convoId)
+
+    def _reloadConvoListIfAny(self):
+        self._loadFromCache()
+
+    # ---------------- full-text hooks (Alt+number / Show message...) ----------------
+
+    def _messageFromLabel(self, message):
+        myDid = self._account["did"] if self._account else None
+        senderDid = message.get("sender_did")
+        if senderDid == myDid:
+            # Translators: Sender label for your own messages in the chat list.
+            return _("You")
+        return self._memberLabel(self._currentConvoId, senderDid)
+
+    def _messageDisplayText(self, message):
+        text = message.get("text", "")
+        replyPreview = message.get("reply_to_text")
+        if replyPreview:
+            # Translators: Reply-preview prefix on a chat message row. First {} is a preview of the original, second {} is this message's own text.
+            text = _("(Reply to: {}) {}").format(replyPreview[:30], text)
+        embedDesc = _describe_message_embed(message.get("embed_json"))
+        if embedDesc:
+            text = f"{text} {embedDesc}".strip() if text else embedDesc
+        return text
+
+    def _checkConvoTreeBoundaryBeforeKey(self, keyCode):
+        # Same deterministic-boundary reasoning as
+        # _checkMessageListBoundaryBeforeKey above, adapted for
+        # TreeCtrl's sibling-based navigation instead of a flat index.
+        item = self.convoTree.GetSelection()
+        if not item.IsOk() or item == self._convoRoot:
+            return
+        if keyCode == wx.WXK_UP:
+            prevItem = self.convoTree.GetPrevSibling(item)
+            if not prevItem.IsOk():
+                soundpack.play("boundary")
+        elif keyCode == wx.WXK_DOWN:
+            nextItem = self.convoTree.GetNextSibling(item)
+            if not nextItem.IsOk():
+                soundpack.play("boundary")
+
+    def onConvoSelected(self, evt):
+        # Defensive guard: the tree can be torn down from a path not yet identified; treat it as a
+        # no-op instead of crashing NVDA.
+        try:
+            if not getattr(self, "convoTree", None):
+                return
+            if getattr(self, "_suppressConvoSelectEvents", False):
+                return
+            item = evt.GetItem()
+            if item.IsOk() and item != self._convoRoot:
+                self._showMessages(self.convoTree.GetItemData(item))
+        except (RuntimeError, AttributeError):
+            pass
+        finally:
+            evt.Skip()
+
+    def _showMessages(self, convoId):
+        # Lock/request status is announced only when the selection changes.
+        previousConvoId = self._currentConvoId
+        # Keep focus on the same message when reloading the SAME convo.
+        previousMessageId = None
+        if convoId == previousConvoId:
+            oldMessages = getattr(self, "_currentMessages", [])
+            focusedIndex = _focused_list_index(self.messageList)
+            if focusedIndex != -1 and focusedIndex < len(oldMessages):
+                previousMessageId = oldMessages[focusedIndex].get("message_id")
+        self.messageList.Freeze()
+        try:
+            self.messageList.DeleteAllItems()
+            if self._account is None:
+                return
+            self._currentConvoId = convoId
+            messages = db.get_messages_for_convo(self._account["id"], convoId)
+            # Same setting/convention as FeedListMixin._applySortOrder --
+            # the DB always returns oldest-first, reverse here so Chat
+            # follows Settings > Display like every other tab.
+            newestFirst = db.get_ui_state("sort_order") != "oldest_first"
+            if newestFirst:
+                messages = list(reversed(messages))
+            convo = next((c for c in self._convos if c["convo_id"] == convoId), None)
+            self._updateActionArea(convo)
+            # Refresh the status bar on every conversation switch, not
+            # only after a message gets marked read or a full reload --
+            # otherwise it can keep showing whatever it last had when the
+            # user checks it right after switching conversations.
+            self._updateStatusBar()
+
+            isRequest = convo is not None and convo.get("status") == "request"
+            isLocked = convo is not None and bool(convo.get("locked")) and not isRequest
+            # Speak lock/request status explicitly -- neither notice is
+            # a Tab stop, and the tree's own "(locked)"/"(request)" tag
+            # only says THAT, not what it means for sending a message.
+            if convoId != previousConvoId:
+                if isLocked:
+                    nvdaUi.message(self.lockNotice.GetLabel())
+                elif isRequest:
+                    nvdaUi.message(self.requestNotice.GetLabel())
+
+            if not messages and isRequest:
+                self.messageList.Hide()
+                self.requestNotice.Show()
+                self.Layout()
+                return
+
+            self.messageList.Show()
+            self.requestNotice.Hide()
+            self.Layout()
+
+            self._currentMessages = messages
+            self._messagesNewestFirst = newestFirst
+            # Suppressed so rendering the list and giving the newest
+            # message initial focus doesn't itself mark it read -- only the
+            # user actually moving focus onto it (or Alt+number) should.
+            self._suppressFocusEvents = True
+            try:
+                for i, message in enumerate(messages):
+                    self._setMessageRow(i, message, insert=True)
+                if messages:
+                    targetIndex = None
+                    if previousMessageId is not None:
+                        targetIndex = next(
+                            (i for i, m in enumerate(messages) if m.get("message_id") == previousMessageId), None
+                        )
+                    if targetIndex is None:
+                        targetIndex = 0 if newestFirst else len(messages) - 1
+                    self.messageList.Focus(targetIndex)
+                    self.messageList.Select(targetIndex)
+                    self.messageList.EnsureVisible(targetIndex)
+            finally:
+                self._suppressFocusEvents = False
+        finally:
+            self.messageList.Thaw()
+
+    def _updateActionArea(self, convo):
+        # Exactly one of compose+Send / Accept+Decline / lock notice is
+        # visible at a time, based on the selected conversation.
+        isRequest = convo is not None and convo.get("status") == "request"
+        isLocked = convo is not None and bool(convo.get("locked")) and not isRequest
+        hasConvo = convo is not None
+        canCompose = hasConvo and not isRequest and not isLocked
+
+        self.composeLabel.Show(canCompose)
+        self.composeText.Show(canCompose)
+        self.emojiButton.Show(canCompose)
+        self.sendButton.Show(canCompose)
+        self.lockNotice.Show(isLocked)
+        self.acceptButton.Show(isRequest)
+        self.acceptButton.Enable(isRequest)
+        self.declineButton.Show(isRequest)
+        self.declineButton.Enable(isRequest)
+        self.Layout()
+
+    def onConvoTreeCharHook(self, evt):
+        # Bound directly on convoTree (not the shared panel-level
+        # EVT_CHAR_HOOK, which only ever checked messageList) so
+        # Up/Down here plays "boundary" at the top/bottom of the
+        # conversation tree specifically -- messageList's own check
+        # stays in _ChatMessagePanelMixin.onCharHook, unaffected.
+        keyCode = evt.GetKeyCode()
+        if keyCode in (wx.WXK_UP, wx.WXK_DOWN) and not evt.HasAnyModifiers():
+            self._checkConvoTreeBoundaryBeforeKey(keyCode)
+        if keymap.matches(evt, "copy_row"):
+            if uiutil.copy_focused_row(self.convoTree):
+                return
+        evt.Skip()
+
+    def onAcceptButton(self, evt):
+        convo = self._currentConvo()
+        # A hidden button's mnemonic still fires; only accept real requests.
+        if convo is not None and convo.get("status") == "request":
+            self._acceptConvo(convo)
+
+    def onDeclineButton(self, evt):
+        convo = self._currentConvo()
+        if convo is not None:
+            self._declineConvo(convo)
+
+    def _memberLabel(self, convoId, did):
+        # Per-SENDER lookup, not per-convo -- a group has more than one
+        # possible "them", so this can't just describe the whole convo
+        # the way a 1:1's single member used to.
+        members = self._membersByConvo.get(convoId, [])
+        member = next((m for m in members if m["did"] == did), None)
+        # Translators: Fallback sender label when a chat member's info isn't cached.
+        fallback = _("Them")
+        if member is None:
+            return fallback
+        return member.get("display_name") or member.get("handle") or fallback
+
+    def _currentConvo(self):
+        item = self.convoTree.GetSelection()
+        if not item.IsOk() or item == self._convoRoot:
+            return None
+        convoId = self.convoTree.GetItemData(item)
+        return next((c for c in self._convos if c["convo_id"] == convoId), None)
+
+    def _convoVisible(self, convo):
+        mode = self._chatFilter
+        isRequest = convo.get("status") == "request"
+        if mode == "unread":
+            return bool(self._account) and db.get_unread_message_count(self._account["id"], convo["convo_id"]) > 0
+        if mode == "direct":
+            return not isRequest and not convo.get("is_group")
+        if mode == "groups":
+            return not isRequest and bool(convo.get("is_group"))
+        if mode == "requests":
+            return isRequest
+        return True
+
+    def onFilterChanged(self, evt):
+        key = CHAT_FILTER_CHOICES[self.filterChoice.GetSelection()][0]
+        if key == self._chatFilter:
+            return
+        self._chatFilter = key
+        db.set_ui_state("chat_filter", key)
+        self._loadFromCache()
+        # Translators: Announced after the chat conversation filter changed. {} is how many conversations match.
+        nvdaUi.message(_("{} conversations.").format(len(self._convos)))
+
+    def _selectConvoById(self, convoId, reveal=False):
+        item, cookie = self.convoTree.GetFirstChild(self._convoRoot)
+        while item.IsOk():
+            if self.convoTree.GetItemData(item) == convoId:
+                self.convoTree.SelectItem(item)
+                return
+            item, cookie = self.convoTree.GetNextChild(self._convoRoot, cookie)
+        if reveal and self._chatFilter != "all":
+            # A conversation opened from elsewhere that the filter hides: show everything.
+            self._chatFilter = "all"
+            self.filterChoice.SetSelection(0)
+            db.set_ui_state("chat_filter", "all")
+            self._loadFromCache()
+            self._selectConvoById(convoId)
+
+    # ---------------- conversation-level actions ----------------
+
+    def onConvoContextMenu(self, evt):
+        item = evt.GetItem()
+        if not item.IsOk() or item == self._convoRoot:
+            return
+        self.convoTree.SelectItem(item)
+        convo = self._currentConvo()
+        if convo is None or convo.get("status") == "request":
+            # Accept/Decline are dedicated always-visible buttons (see
+            # _updateActionArea) -- nothing else applies to a request.
+            return
+
+        isGroup = bool(convo.get("is_group"))
+        locked = bool(convo.get("locked"))
+        isAdmin = bool(convo.get("is_admin"))
+
+        menu = wx.Menu()
+        # Translators: Context menu item to mark a conversation read.
+        markReadItem = menu.Append(wx.ID_ANY, _("&Mark read"))
+        # Translators: Context menu item to mark every conversation read.
+        markAllReadItem = menu.Append(wx.ID_ANY, _("Mark &all read"))
+        # Translators: Context menu item to mute a conversation.
+        # Translators: Context menu item to unmute a conversation.
+        muteItem = menu.Append(wx.ID_ANY, _("U&nmute") if convo.get("muted") else _("M&ute"))
+        self.Bind(wx.EVT_MENU, lambda e: self._markConvoRead(convo), markReadItem)
+        self.Bind(wx.EVT_MENU, lambda e: self._markAllConvosRead(), markAllReadItem)
+        self.Bind(wx.EVT_MENU, lambda e: self._toggleMuteConvo(convo), muteItem)
+
+        # An owner can't leave until the group is locked (OwnerCannotLeave): only offer Leave when
+        # that doesn't apply.
+        if not (isGroup and isAdmin and not locked):
+            # Translators: Context menu item to leave a conversation.
+            leaveItem = menu.Append(wx.ID_ANY, _("&Leave conversation..."))
+            self.Bind(wx.EVT_MENU, lambda e: self._leaveConvo(convo), leaveItem)
+        if isGroup and isAdmin:
+            # Locking requires the owner (InsufficientRole otherwise).
+            # Translators: Context menu item to unlock a group conversation.
+            # Translators: Context menu item to lock a group conversation.
+            lockItem = menu.Append(wx.ID_ANY, _("Unlo&ck this group") if locked else _("Loc&k this group"))
+            self.Bind(wx.EVT_MENU, lambda e: self._setGroupLocked(convo, not locked), lockItem)
+
+        # Translators: Context menu item to open a conversation in its own removable tab.
+        openTabItem = menu.Append(wx.ID_ANY, _("&Open in new tab..."))
+        self.Bind(wx.EVT_MENU, lambda e: self._openInNewTab(convo), openTabItem)
+        if isGroup:
+            # Translators: Context menu item to add/remove group members.
+            manageMembersItem = menu.Append(wx.ID_ANY, _("Mana&ge members..."))
+            self.Bind(wx.EVT_MENU, lambda e: self._manageGroupMembers(convo), manageMembersItem)
+        if isGroup and isAdmin:
+            # Renaming requires the owner too.
+            # Translators: Context menu item to rename a group.
+            editNameItem = menu.Append(wx.ID_ANY, _("&Edit name..."))
+            self.Bind(wx.EVT_MENU, lambda e: self._editGroupName(convo), editNameItem)
+        if isGroup and isAdmin:
+            # Translators: Context menu item to view pending group join requests.
+            joinRequestsItem = menu.Append(wx.ID_ANY, _("&Join requests..."))
+            self.Bind(wx.EVT_MENU, lambda e: JoinRequestsDialog(self, self._account, convo).Show(), joinRequestsItem)
+            # Translators: Context menu item to manage the group's invite link.
+            inviteLinkItem = menu.Append(wx.ID_ANY, _("&Invite link..."))
+            self.Bind(wx.EVT_MENU, lambda e: InviteLinkDialog(self, self._account, convo).Show(), inviteLinkItem)
+
+        self.PopupMenu(menu)
+        menu.Destroy()
+
+    def _manageGroupMembers(self, convo):
+        members = self._membersByConvo.get(convo["convo_id"], [])
+        gui.mainFrame.prePopup()
+        dlg = ManageGroupMembersDialog(self, self._account, convo, members)
+        dlg.Show()
+
+    def _editGroupName(self, convo):
+        # Translators: Prompt for the rename-group text entry dialog.
+        # Translators: Title of the rename-group dialog.
+        dlg = wx.TextEntryDialog(self, _("New group name:"), _("Edit group name"), value=convo.get("group_name") or "")
+        if dlg.ShowModal() != wx.ID_OK:
+            dlg.Destroy()
+            return
+        name = dlg.GetValue().strip()
+        dlg.Destroy()
+        if not name:
+            # Translators: Announced when trying to rename a group to an empty name.
+            nvdaUi.message(_("Group name can't be empty."))
+            return
+        convoId = convo["convo_id"]
+        previousName = convo.get("group_name")
+        convo["group_name"] = name
+        db.set_convo_group_name(self._account["id"], convoId, name)
+        self._refreshConvoLabel(convoId)
+        # Translators: Announced after renaming a group. {} is the new name.
+        nvdaUi.message(_('Group renamed to "{}".').format(name))
+        self._notifyConvoChanged(convoId)
+
+        def worker():
+            try:
+                atprotoClient = client.get_client_for_active_account()
+                client.edit_group(atprotoClient, convoId, name)
+                client.sync_convos(atprotoClient, self._account["id"], self._account["did"])
+                error = None
+            except Exception as e:
+                error = str(e)
+            wx.CallAfter(self._onEditGroupNameDone, convoId, name, previousName, error)
+
+        uiutil.start_worker(worker, progress=False)
+
+    @uiutil.safe_ui_callback
+    def _onEditGroupNameDone(self, convoId, name, previousName, error):
+        if not error:
+            self._reloadMessagesIfCurrent(convoId)
+            return
+        log.error(f"NVSky: rename group failed: {error}")
+        convo = next((c for c in self._convos if c["convo_id"] == convoId), None)
+        if convo is not None:
+            convo["group_name"] = previousName
+        db.set_convo_group_name(self._account["id"], convoId, previousName)
+        self._refreshConvoLabel(convoId)
+        # Translators: Announced when renaming a group fails. {} is the error message.
+        nvdaUi.message(_("Could not rename group: {}").format(error))
+        self._notifyConvoChanged(convoId)
+
+    def _setGroupLocked(self, convo, locked):
+        # Optimistic UI (same pattern as _markConvoRead): we already
+        # know the result, so update DB + UI immediately instead of a
+        # full sync round-trip.
+        convoId = convo["convo_id"]
+        db.set_convo_locked(self._account["id"], convoId, locked)
+        convo["locked"] = int(locked)
+        self._refreshConvoLabel(convoId)
+        if self._currentConvoId == convoId:
+            self._updateActionArea(convo)
+        # Translators: Announced after locking a group conversation.
+        # Translators: Announced after unlocking a group conversation.
+        nvdaUi.message(_("Group locked.") if locked else _("Group unlocked."))
+        self._notifyConvoChanged(convoId)
+
+        def worker():
+            try:
+                atprotoClient = client.get_client_for_active_account()
+                if locked:
+                    client.lock_convo(atprotoClient, convoId)
+                else:
+                    client.unlock_convo(atprotoClient, convoId)
+                # Silent background reconcile -- no "checking for
+                # updates" chatter, no re-announcing the result the user
+                # already heard above.
+                client.sync_convo_messages(atprotoClient, self._account["id"], convoId)
+                error = None
+            except Exception as e:
+                error = str(e)
+            wx.CallAfter(self._onSetGroupLockedDone, convoId, locked, error)
+
+        uiutil.start_worker(worker, progress=False)
+
+    @uiutil.safe_ui_callback
+    def _onSetGroupLockedDone(self, convoId, requestedLocked, error):
+        if error:
+            log.error(f"NVSky: lock/unlock group failed: {error}")
+            # Roll back the optimistic update -- the server never
+            # actually applied it.
+            db.set_convo_locked(self._account["id"], convoId, not requestedLocked)
+            convo = next((c for c in self._convos if c["convo_id"] == convoId), None)
+            if convo is not None:
+                convo["locked"] = int(not requestedLocked)
+                self._refreshConvoLabel(convoId)
+                if self._currentConvoId == convoId:
+                    self._updateActionArea(convo)
+            if requestedLocked:
+                # Translators: Announced when locking a group fails. {} is the error message.
+                nvdaUi.message(_("Could not lock the group: {}").format(error))
+            else:
+                # Translators: Announced when unlocking a group fails. {} is the error message.
+                nvdaUi.message(_("Could not unlock the group: {}").format(error))
+            self._notifyConvoChanged(convoId)
+            return
+        # Quiet resync already landed the authoritative state -- just
+        # re-render if still on screen. No announcement needed, the
+        # user already heard the result above.
+        self._reloadMessagesIfCurrent(convoId)
+
+    def _acceptConvo(self, convo):
+        convoId = convo["convo_id"]
+
+        # Optimistic: flip local status immediately and re-render (a
+        # request becomes a normal convo -- compose box instead of
+        # Accept/Decline, re-sorts to after the remaining requests)
+        # instead of waiting on a full onCheckForUpdates() resync.
+        db.set_convo_status(self._account["id"], convoId, "accepted")
+        self._loadFromCache()
+        self._selectConvoById(convoId, True)
+        # Translators: Announced after accepting a chat message request.
+        nvdaUi.message(_("Accepted."))
+
+        def worker():
+            try:
+                atprotoClient = client.get_client_for_active_account()
+                client.accept_convo(atprotoClient, convoId)
+                error = None
+            except Exception as e:
+                error = str(e)
+            wx.CallAfter(self._onAcceptConvoDone, convoId, error)
+
+        uiutil.start_worker(worker, progress=False)
+
+    @uiutil.safe_ui_callback
+    def _onAcceptConvoDone(self, convoId, error):
+        if not error:
+            return
+        log.error(f"NVSky: accept conversation failed: {error}")
+        # Roll back -- the server never actually accepted it.
+        db.set_convo_status(self._account["id"], convoId, "request")
+        self._loadFromCache()
+        self._selectConvoById(convoId, True)
+        # Translators: Announced when a conversation action fails. {} is the error message.
+        nvdaUi.message(_("Action failed: {}").format(error))
+
+    def _declineConvo(self, convo):
+        name = db.describe_convo_from_members(convo, self._membersByConvo.get(convo["convo_id"], []))
+        confirm = wx.MessageDialog(
+            self,
+            # Translators: Confirmation body for declining a chat message request. {} is who it's from.
+            _("Decline this message request from {}?").format(name),
+            # Translators: Title of the decline-request confirmation dialog.
+            _("Decline request"), wx.YES_NO | wx.NO_DEFAULT,
+        )
+        confirmed = confirm.ShowModal() == wx.ID_YES
+        confirm.Destroy()
+        if not confirmed:
+            return
+        # No separate "decline" endpoint -- leaving an unaccepted convo
+        # is how Bluesky itself represents declining a request.
+        self._leaveConvo(convo)
+
+    def _markConvoRead(self, convo):
+        convoId = convo["convo_id"]
+        # Zero the local unread state immediately instead of waiting on
+        # the server round-trip. Deliberately does NOT call
+        # onCheckForUpdates() after this -- a full resync could pull the
+        # old unread_count back from the server if it hasn't caught up
+        # yet, undoing the fix it's meant to provide.
+        db.mark_convo_read_local(self._account["id"], convoId)
+        db.mark_all_messages_read(self._account["id"], convoId)
+        self._loadFromCache()
+        self._selectConvoById(convoId)
+        self._notifyConvoChanged(convoId)
+
+        def worker():
+            try:
+                atprotoClient = client.get_client_for_active_account()
+                client.mark_convo_read(atprotoClient, convoId)
+                error = None
+            except Exception as e:
+                error = str(e)
+            wx.CallAfter(self._onMarkReadDone, error)
+
+        uiutil.start_worker(worker, progress=False)
+
+    @uiutil.safe_ui_callback
+    def _onMarkReadDone(self, error):
+        if error:
+            log.error(f"NVSky: mark convo read failed server-side: {error}")
+            # Translators: Announced when the local mark-read succeeded but the server update failed. {} is the error message.
+            nvdaUi.message(_("Marked as read locally, but the server update failed: {}").format(error))
+            return
+        # Translators: Announced after marking a conversation read.
+        nvdaUi.message(_("Marked as read."))
+
+    def _markAllConvosRead(self):
+        if self._account is None:
+            return
+        for convo in self._convos:
+            db.mark_convo_read_local(self._account["id"], convo["convo_id"])
+            db.mark_all_messages_read(self._account["id"], convo["convo_id"])
+        self._loadFromCache()
+        # Translators: Announced after marking every conversation read.
+        nvdaUi.message(_("All conversations marked read."))
+
+        def worker():
+            try:
+                atprotoClient = client.get_client_for_active_account()
+                client.mark_all_convos_read(atprotoClient)
+            except Exception as e:
+                log.error(f"NVSky: background mark-all-read failed: {e}")
+
+        uiutil.start_worker(worker, progress=False)
+
+    def _toggleMuteConvo(self, convo):
+        convoId = convo["convo_id"]
+        wasMuted = bool(convo.get("muted"))
+
+        # Optimistic, same pattern as _setGroupLocked -- no more full
+        # onCheckForUpdates() resync just to flip one flag.
+        db.set_convo_muted(self._account["id"], convoId, not wasMuted)
+        convo["muted"] = int(not wasMuted)
+        self._refreshConvoLabel(convoId)
+        # Translators: Announced after unmuting a conversation.
+        # Translators: Announced after muting a conversation.
+        nvdaUi.message(_("Unmuted.") if wasMuted else _("Muted."))
+
+        def worker():
+            try:
+                atprotoClient = client.get_client_for_active_account()
+                if wasMuted:
+                    client.unmute_convo(atprotoClient, convoId)
+                else:
+                    client.mute_convo(atprotoClient, convoId)
+                error = None
+            except Exception as e:
+                error = str(e)
+            wx.CallAfter(self._onToggleMuteConvoDone, convo, wasMuted, error)
+
+        uiutil.start_worker(worker, progress=False)
+
+    @uiutil.safe_ui_callback
+    def _onToggleMuteConvoDone(self, convo, previousMuted, error):
+        if not error:
+            return
+        log.error(f"NVSky: mute/unmute conversation failed: {error}")
+        # Roll back the optimistic update -- the server never actually
+        # applied it.
+        db.set_convo_muted(self._account["id"], convo["convo_id"], previousMuted)
+        convo["muted"] = int(previousMuted)
+        self._refreshConvoLabel(convo["convo_id"])
+        # Translators: Announced when a conversation action fails. {} is the error message.
+        nvdaUi.message(_("Action failed: {}").format(error))
+
+    def _leaveConvo(self, convo):
+        name = db.describe_convo_from_members(convo, self._membersByConvo.get(convo["convo_id"], []))
+        confirm = wx.MessageDialog(
+            self,
+            # Translators: Confirmation body for leaving a conversation. {} is who it's with.
+            _("Leave this conversation with {}? It will be removed from your list.").format(name),
+            # Translators: Title of the leave-conversation confirmation dialog.
+            _("Leave conversation"), wx.YES_NO | wx.NO_DEFAULT,
+        )
+        confirmed = confirm.ShowModal() == wx.ID_YES
+        confirm.Destroy()
+        if not confirmed:
+            return
+
+        convoId = convo["convo_id"]
+
+        # Optimistic: drop the tree item now; DB rows stay until the server
+        # succeeds (leaving can fail, e.g. OwnerCannotLeave).
+        item, cookie = self.convoTree.GetFirstChild(self._convoRoot)
+        while item.IsOk():
+            if self.convoTree.GetItemData(item) == convoId:
+                self.convoTree.Delete(item)
+                break
+            item, cookie = self.convoTree.GetNextChild(self._convoRoot, cookie)
+        self._convos = [c for c in self._convos if c["convo_id"] != convoId]
+        self._updateStatusBar()
+        soundpack.play("delete")
+        # Translators: Announced after leaving a conversation.
+        nvdaUi.message(_("Left conversation."))
+
+        def worker():
+            try:
+                atprotoClient = client.get_client_for_active_account()
+                client.leave_convo(atprotoClient, convoId)
+                db.delete_convo(self._account["id"], convoId)
+                error = None
+            except Exception as e:
+                error = str(e)
+            wx.CallAfter(self._onLeaveConvoDone, error)
+
+        # Plain thread, not uiutil.start_worker -- same fix as
+        # listsWindow.py's Remove list, same reasoning.
+        uiutil.start_worker(worker, progress=False)
+
+    @uiutil.safe_ui_callback
+    def _onLeaveConvoDone(self, error):
+        if not error:
+            return
+        log.error(f"NVSky: leave conversation failed: {error}")
+        soundpack.play("error")
+        # Roll back -- the DB rows were never actually deleted, so a
+        # plain reload brings the conversation back.
+        self._loadFromCache()
+        if "OwnerCannotLeave" in error:
+            # Translators: Announced when leaving fails because the account owns and hasn't locked this group.
+            nvdaUi.message(_(
+                "You're the owner of this group -- lock it first "
+                "(right-click the conversation, Lock this group), "
+                "then you'll be able to leave."
+            ))
+        else:
+            # Translators: Announced when leaving a conversation fails. {} is the error message.
+            nvdaUi.message(_("Could not leave conversation: {}").format(error))
+
+    def _openInNewTab(self, convo):
+        mainWindow = self.GetTopLevelParent()
+        members = self._membersByConvo.get(convo["convo_id"], [])
+        panel = ConvoTabWindow(mainWindow.notebook, dict(convo), self._account, members, origin_key="chat")
+        label = db.describe_convo_from_members(convo, members)
+        # Translators: Title of a popped-out conversation tab. {} is the conversation's display name.
+        mainWindow.addTab(panel, _("Chat: {}").format(label), select=True, removable=True)
+        db.add_open_temp_tab(self._account["id"], {
+            "type": "conversation",
+            "key": convo["convo_id"],
+            "convo_id": convo["convo_id"],
+            "origin_key": "chat",
+        })
+
+    # ---------------- check for updates (syncs EVERY conversation) ----------------
+
+    def onRefreshSelectedConvo(self):
+        # Plain F5 -- cheap, single-conversation refresh (the full
+        # sweep is Ctrl+F5, see onCheckForUpdates below).
+        convoId = self._currentConvoId
+        if not convoId or self._account is None:
+            # Translators: Announced when F5 is pressed with no conversation selected.
+            nvdaUi.message(_("Select a conversation first."))
+            return
+        # Translators: Announced while checking a single conversation for updates.
+        nvdaUi.message(_("Checking for updates, please wait..."))
+        soundpack.start_progress()
+        previousMessageCount = len(getattr(self, "_currentMessages", []))
+
+        def worker():
+            try:
+                atprotoClient = client.get_client_for_active_account()
+                client.sync_convo_messages(atprotoClient, self._account["id"], convoId)
+                error = None
+            except Exception as e:
+                error = str(e)
+            wx.CallAfter(self._onRefreshSelectedConvoDone, convoId, error, previousMessageCount)
+
+        uiutil.start_worker(worker, progress=False)
+
+    @uiutil.safe_ui_callback
+    def _onRefreshSelectedConvoDone(self, convoId, error, previousMessageCount):
+        soundpack.stop_progress()
+        if error:
+            log.error(f"NVSky: conversation refresh failed: {error}")
+            soundpack.play("error")
+            # Translators: Announced when checking a conversation for updates fails. {} is the error message.
+            nvdaUi.message(_("Could not check for updates: {}").format(error))
+            return
+        self._reloadMessagesIfCurrent(convoId)
+        convo = next((c for c in self._convos if c["convo_id"] == convoId), None)
+        members = self._membersByConvo.get(convoId, [])
+        # Translators: Fallback name when a conversation's members aren't cached.
+        name = db.describe_convo_from_members(convo, members) if convo else _("this conversation")
+        newCount = len(getattr(self, "_currentMessages", []))
+        if newCount <= previousMessageCount:
+            # Translators: Announced when a conversation refresh finds nothing new. {} is the conversation name.
+            nvdaUi.message(_("No new chat for {}.").format(name))
+        else:
+            # Translators: Announced when a conversation refresh finds new messages. {} is the conversation name.
+            nvdaUi.message(_("{} updated.").format(name))
+
+    def _syncForBulkCheck(self, atprotoClient):
+        # Snapshot (unread_count, last_message_sent_at) per convo --
+        # summed unread_count alone missed real changes (already-read
+        # elsewhere, flat unread with new last-message, etc).
+        beforeSnapshot = {
+            c["convo_id"]: (c.get("unread_count") or 0, c.get("last_message_sent_at"))
+            for c in self._convos
+        }
+        client.sync_convos(atprotoClient, self._account["id"], self._account["did"])
+        afterConvos = db.get_convos(self._account["id"])
+        afterSnapshot = {
+            c["convo_id"]: (c.get("unread_count") or 0, c.get("last_message_sent_at"))
+            for c in afterConvos
+        }
+        return afterSnapshot != beforeSnapshot
+
+    def _reloadAfterBulkCheck(self, moveFocus=True):
+        # _loadFromCache() rebuilds convoTree's items, which pulls real
+        # focus back onto it even if messageList had focus -- capture
+        # and restore explicitly instead of trusting native behavior.
+        hadMessageListFocus = self.messageList.HasFocus()
+        currentConvo = self._currentConvo()
+        self._loadFromCache()
+        if currentConvo:
+            self._selectConvoById(currentConvo["convo_id"])
+        if not moveFocus and hadMessageListFocus:
+            self.messageList.SetFocus()
+
+    def onCheckForUpdates(self, evt=None):
+        if self._account is None:
+            # Translators: Announced when checking Chat for updates with no active account.
+            nvdaUi.message(_("No active account."))
+            return
+        # Translators: Announced while checking Chat for updates (Ctrl+F5 or app-wide check).
+        nvdaUi.message(_("Checking Chat for updates, please wait..."))
+        soundpack.start_progress()
+        currentConvo = self._currentConvo()
+        previousMessageCount = len(getattr(self, "_currentMessages", [])) if currentConvo else 0
+
+        def worker():
+            try:
+                atprotoClient = client.get_client_for_active_account()
+                client.sync_convos(atprotoClient, self._account["id"], self._account["did"])
+                error = None
+            except Exception as e:
+                error = str(e)
+            wx.CallAfter(self._onCheckForUpdatesDone, error, previousMessageCount)
+
+        uiutil.start_worker(worker, progress=False)
+
+    @uiutil.safe_ui_callback
+    def _onCheckForUpdatesDone(self, error, previousMessageCount=0):
+        soundpack.stop_progress()
+        if error:
+            log.error(f"NVSky: Chat sync failed: {error}")
+            soundpack.play("error")
+            # Translators: Announced when checking Chat for updates fails. {} is the error message.
+            nvdaUi.message(_("Could not check Chat for updates: {}").format(error))
+            return
+        currentConvoBefore = self._currentConvo()
+        self._loadFromCache()
+        if currentConvoBefore:
+            self._selectConvoById(currentConvoBefore["convo_id"])
+        newMessageCount = len(getattr(self, "_currentMessages", []))
+        if currentConvoBefore and newMessageCount <= previousMessageCount:
+            members = self._membersByConvo.get(currentConvoBefore["convo_id"], [])
+            # Translators: Fallback name when a conversation's members aren't cached.
+            name = db.describe_convo_from_members(currentConvoBefore, members) if members or currentConvoBefore.get("is_group") else _("this conversation")
+            # Translators: Announced when checking Chat for updates finds nothing new. {} is the conversation name.
+            nvdaUi.message(_("No new chat for {}.").format(name))
+        else:
+            # Translators: Announced when checking Chat for updates finds new messages.
+            nvdaUi.message(_("Chat updated."))
+
+
+class ConvoTabWindow(RemovableTabMixin, _ChatMessagePanelMixin, wx.Panel):
+    """
+    Pop-out single-conversation view, opened via "Open in new tab..."
+    from ChatWindow's conversation context menu -- opt-in, not shown by
+    default. Just a message list + its own compose box for this one
+    conversation. Removable (Ctrl+W) unlike the main Chat tab.
+    """
+
+    def __init__(self, parent, convo, account, members=None, origin_key=None):
+        super().__init__(parent)
+
+        self._convo = convo
+        self._account = account
+        self._replyToMessageId = None
+        self._jumpBackMessageId = None
+        self._currentConvoId = convo["convo_id"]
+        self._suppressFocusEvents = False
+        self._originTabKey = origin_key
+        if members is None:
+            members = db.get_convo_members(account["id"], convo["convo_id"]) if account else []
+        self._members = members
+        self.TAB_NAME = db.describe_convo_from_members(convo, self._members)
+        self.TAB_TEMP_TYPE = "conversation"
+        self.TAB_TEMP_KEY = convo["convo_id"]
+
+        sizer = wx.BoxSizer(wx.VERTICAL)
+
+        self.messageList = wx.ListCtrl(self, style=wx.LC_REPORT)
+        self._buildMessageListColumns()
+        sizer.Add(self.messageList, proportion=1, flag=wx.EXPAND | wx.ALL, border=10)
+
+        composeRow = wx.BoxSizer(wx.HORIZONTAL)
+        self.composeText = wx.TextCtrl(self, style=wx.TE_MULTILINE | wx.TE_PROCESS_ENTER, size=(-1, 60))
+        # Translators: Button to open the emoji picker for the compose box.
+        self.emojiButton = wx.Button(self, label=_("&Emoji..."))
+        # Translators: Button to send the composed chat message. Shows the Ctrl+Enter shortcut.
+        self.sendButton = wx.Button(self, label=_("&Send") + keymap.hint("send"))
+        composeRow.Add(self.composeText, proportion=1, flag=wx.EXPAND | wx.RIGHT, border=5)
+        composeRow.Add(self.emojiButton, flag=wx.RIGHT, border=5)
+        composeRow.Add(self.sendButton)
+        sizer.Add(composeRow, flag=wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, border=5)
+
+        self.charCountLabel = wx.StaticText(self, label="")
+        sizer.Add(self.charCountLabel, flag=wx.LEFT | wx.BOTTOM, border=10)
+
+        self.lockNotice = wx.StaticText(
+            # Translators: Shown in place of the compose box for a locked group chat.
+            self, label=_("This group is locked -- no new messages can be sent."),
+        )
+        sizer.Add(self.lockNotice, flag=wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, border=10)
+        self.lockNotice.Hide()
+
+        replyRow = wx.BoxSizer(wx.HORIZONTAL)
+        self.replyingToLabel = wx.StaticText(self, label="")
+        # Translators: Button to cancel an in-progress reply-to-message.
+        self.cancelReplyButton = wx.Button(self, label=_("&Cancel reply"))
+        replyRow.Add(self.replyingToLabel, proportion=1, flag=wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, border=5)
+        replyRow.Add(self.cancelReplyButton)
+        sizer.Add(replyRow, flag=wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, border=10)
+        self.replyingToLabel.Hide()
+        self.cancelReplyButton.Hide()
+
+        self.statusBar = wx.StatusBar(self)
+        # Translators: Accessible name of a conversation tab's status bar. {} is the conversation name.
+        self.statusBar.SetName(_("{} status").format(self.TAB_NAME))
+        sizer.Add(self.statusBar, flag=wx.EXPAND)
+
+        self.SetSizer(sizer)
+
+        self.sendButton.Bind(wx.EVT_BUTTON, self.onSend)
+        self.emojiButton.Bind(wx.EVT_BUTTON, self.onInsertEmoji)
+        self.composeText.Bind(wx.EVT_TEXT, self.onComposeTextChanged)
+        self.cancelReplyButton.Bind(wx.EVT_BUTTON, self.onCancelReply)
+        self.messageList.Bind(wx.EVT_CONTEXT_MENU, self.onMessageContextMenu)
+        self.messageList.Bind(wx.EVT_LIST_ITEM_FOCUSED, self.onMessageFocused)
+        self.Bind(wx.EVT_CHAR_HOOK, self.onCharHook)
+
+        self._updateTitle()
+        self._updateActionArea()
+        self._loadMessages(moveFocus=False)
+        # moveFocus=False here just so addTab()'s _restoreFocusPosition check finds this method
+        self._restoreFocusPosition(moveFocus=False)
+        
+    def _restoreFocusPosition(self, moveFocus=True):
+        if moveFocus:
+            self.messageList.SetFocus()
+
+    def _updateActionArea(self):
+        isLocked = bool(self._convo.get("locked"))
+        self.composeText.Show(not isLocked)
+        self.emojiButton.Show(not isLocked)
+        self.sendButton.Show(not isLocked)
+        self.lockNotice.Show(isLocked)
+        self.Layout()
+
+    def _updateTitle(self):
+        # Translators: Fallback account label in the window title when no account is active.
+        accountLabel = self._account["handle"] if self._account else _("no account")
+        notebook = self.GetParent()
+        index = notebook.FindPage(self)
+        if index != wx.NOT_FOUND:
+            notebook.SetPageText(index, self.TAB_NAME)
+            if index == notebook.GetSelection():
+                self.GetTopLevelParent().SetTitle(f"{self.TAB_NAME} - NVSky - {accountLabel}")
+        self._updateStatusBar()
+
+    def onTabActivated(self):
+        # Translators: Announced when switching to a conversation tab. {} is the tab name.
+        nvdaUi.message(_("{} tab").format(self.TAB_NAME))
+        self._loadMessages()  # moveFocus=True by default -- handles it internally now
+
+    def onTabRemoved(self):
+        # Called by MainWindow.removeCurrentTab() before DeletePage(): forget
+        # this tab so it isn't restored next launch.
+        if self._account is not None:
+            db.remove_open_temp_tab(self._account["id"], "conversation", self._convo["convo_id"])
+        # Return to the tab this was opened from, not wx.Notebook's auto-pick.
+        if self._originTabKey:
+            mainWindow = self.GetTopLevelParent()
+            for panel in mainWindow.getOpenTabs():
+                identity = mainWindow._getTabIdentity(panel)
+                if identity and identity.get("key") == self._originTabKey:
+                    mainWindow.notebook.SetSelection(mainWindow.notebook.FindPage(panel))
+                    break
+
+    def onTabRenamed(self, newName):
+        # MainWindow._applyTabName() calls this (if present) right
+        # after updating panel.TAB_NAME in memory -- persists the new
+        # name into this tab's existing db.get_open_temp_tabs() entry
+        # so it survives past this session.
+        if self._account is not None:
+            db.set_temp_tab_custom_name(self._account["id"], "conversation", self._convo["convo_id"], newName)
+
+    def _afterMessageRead(self, convoId):
+        self._updateStatusBar()
+        self._notifyConvoChanged(convoId)
+
+    def _refreshConvoLabel(self, convoId):
+        if convoId != self._convo["convo_id"]:
+            return
+        freshConvo = db.get_convo(self._account["id"], convoId) if self._account else None
+        if freshConvo is not None:
+            self._convo = freshConvo
+        self.TAB_NAME = db.describe_convo_from_members(self._convo, self._members)
+        self._updateTitle()
+
+    def _reloadMessagesIfCurrent(self, convoId, moveFocus=True):
+        # Only one conversation here, so "current" is unconditional.
+        # moveFocus=False (used by notifyConvoChanged cross-tab sync)
+        # avoids SetFocus() stealing focus from another active tab.
+        self._loadMessages(moveFocus=moveFocus)
+
+    # ---------------- full-text hooks (Alt+number / Show message...) ----------------
+
+    def _messageFromLabel(self, message):
+        myDid = self._account["did"] if self._account else None
+        senderDid = message.get("sender_did")
+        if senderDid == myDid:
+            # Translators: Sender label for your own messages in the chat list.
+            return _("You")
+        member = next((m for m in self._members if m["did"] == senderDid), None)
+        if member is None:
+            return self.TAB_NAME
+        return member.get("display_name") or member.get("handle") or self.TAB_NAME
+
+    def _messageDisplayText(self, message):
+        text = message.get("text", "")
+        replyToId = message.get("reply_to_message_id")
+        if replyToId:
+            messageById = {m["message_id"]: m for m in getattr(self, "_currentMessages", [])}
+            replyMessage = messageById.get(replyToId)
+            if replyMessage is not None:
+                preview = (replyMessage.get("text") or "")[:30]
+                # Translators: Reply-preview prefix on a chat message row. First {} is a preview of the original, second {} is this message's own text.
+                text = _("(Reply to: {}) {}").format(preview, text)
+        embedDesc = _describe_message_embed(message.get("embed_json"))
+        if embedDesc:
+            text = f"{text} {embedDesc}".strip() if text else embedDesc
+        return text
+
+    def _updateStatusBar(self):
+        unread = db.get_unread_message_count(self._account["id"], self._convo["convo_id"]) if self._account else 0
+        messages = getattr(self, "_currentMessages", [])
+        # Translators: Conversation tab status bar text. First {} is the tab name, second {} is unread count, third {} is message count.
+        self.statusBar.SetStatusText(_("{} {} unread {} messages").format(self.TAB_NAME, unread, len(messages)))
+        from .. import refresh_tray
+        refresh_tray()
+
+    def _loadMessages(self, moveFocus=True):
+        # Refresh self._convo from DB every time -- this tab's copy is
+        # a one-time snapshot, so it never picks up a lock/unlock from
+        # elsewhere on its own otherwise.
+        freshConvo = db.get_convo(self._account["id"], self._convo["convo_id"]) if self._account else None
+        if freshConvo is not None:
+            self._convo = freshConvo
+        self._updateActionArea()
+
+        previousMessageId = None
+        oldMessages = getattr(self, "_currentMessages", None)
+        if oldMessages:
+            focusedIndex = _focused_list_index(self.messageList)
+            if focusedIndex != -1 and focusedIndex < len(oldMessages):
+                previousMessageId = oldMessages[focusedIndex].get("message_id")
+
+        self.messageList.Freeze()
+        self.messageList.DeleteAllItems()
+        messages = db.get_messages_for_convo(self._account["id"], self._convo["convo_id"])
+        newestFirst = db.get_ui_state("sort_order") != "oldest_first"
+        if newestFirst:
+            messages = list(reversed(messages))
+        self._currentMessages = messages
+        self._messagesNewestFirst = newestFirst
+        self._suppressFocusEvents = True
+        try:
+            for i, message in enumerate(messages):
+                self._setMessageRow(i, message, insert=True)
+            if messages:
+                targetIndex = None
+                if previousMessageId is not None:
+                    targetIndex = next(
+                        (i for i, m in enumerate(messages) if m.get("message_id") == previousMessageId), None
+                    )
+                if targetIndex is None:
+                    targetIndex = 0 if newestFirst else len(messages) - 1
+                # SetFocus() before Focus()/Select(): the reverse order double-announces on a tab
+                # switch.
+                if moveFocus:
+                    self.messageList.SetFocus()
+                self.messageList.Focus(targetIndex)
+                self.messageList.Select(targetIndex)
+                self.messageList.EnsureVisible(targetIndex)
+        finally:
+            self._suppressFocusEvents = False
+            self.messageList.Thaw()
+        self._updateStatusBar()
+
+# ---------------- check for updates (syncs THIS conversation only) ----------------
+
+    def onRefreshSelectedConvo(self):
+        # This tab only ever shows one conversation, so plain F5 and
+        # Ctrl+F5 mean the same thing here already.
+        self.onCheckForUpdates(None)
+
+    def _syncForBulkCheck(self, atprotoClient):
+        convoId = self._convo["convo_id"]
+        before = len(db.get_messages_for_convo(self._account["id"], convoId))
+        client.sync_convo_messages(atprotoClient, self._account["id"], convoId)
+        after = len(db.get_messages_for_convo(self._account["id"], convoId))
+        return after != before
+
+    def _reloadAfterBulkCheck(self, moveFocus=True):
+        self._loadMessages(moveFocus=moveFocus)
+
+    def onCheckForUpdates(self, evt=None):
+        convoId = self._convo["convo_id"]
+        # Translators: Announced while checking a single conversation tab for updates. {} is the tab name.
+        nvdaUi.message(_("Checking {} for updates, please wait...").format(self.TAB_NAME))
+        soundpack.start_progress()
+        previousMessageCount = len(getattr(self, "_currentMessages", []))
+
+        def worker():
+            try:
+                atprotoClient = client.get_client_for_active_account()
+                client.sync_convo_messages(atprotoClient, self._account["id"], convoId)
+                error = None
+            except Exception as e:
+                error = str(e)
+            wx.CallAfter(self._onCheckForUpdatesDone, error, previousMessageCount)
+
+        uiutil.start_worker(worker, progress=False)
+
+    @uiutil.safe_ui_callback
+    def _onCheckForUpdatesDone(self, error, previousMessageCount=0):
+        soundpack.stop_progress()
+        if error:
+            log.error(f"NVSky: conversation sync failed: {error}")
+            soundpack.play("error")
+            # Translators: Announced when checking a conversation tab for updates fails. {} is the error message.
+            nvdaUi.message(_("Could not check for updates: {}").format(error))
+            return
+        self._loadMessages()
+        if len(getattr(self, "_currentMessages", [])) <= previousMessageCount:
+            # Translators: Announced when a conversation tab refresh finds nothing new. {} is the tab name.
+            nvdaUi.message(_("No new chat for {}.").format(self.TAB_NAME))
+        else:
+            # Translators: Announced when a conversation tab refresh finds new messages. {} is the tab name.
+            nvdaUi.message(_("{} updated.").format(self.TAB_NAME))
