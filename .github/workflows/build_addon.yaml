@@ -1,8 +1,12 @@
 name: Release NVDA Add-on
 
+# Tag push (v1.2.3): build and publish a GitHub Release, as before.
+# Manual run (Actions tab > this workflow > Run workflow): build only, then keep the add-on and the
+# .pot as two separate files for 7 days. Nothing is released.
 on:
   push:
     tags: ['v*.*.*']
+  workflow_dispatch: {}
 
 jobs:
   build_and_release:
@@ -36,7 +40,28 @@ jobs:
       - name: Build Add-on and Pot file
         run: scons && scons pot
 
+      # ---- manual run: keep the two files as plain (unzipped) artifacts for 7 days ----
+      - name: Keep the add-on file (manual run)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v7
+        with:
+          path: "*.nvda-addon"
+          archive: false
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Keep the .pot file (manual run)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v7
+        with:
+          path: "*.pot"
+          archive: false
+          retention-days: 7
+          if-no-files-found: error
+
+      # ---- tag push: publish the release ----
       - name: Extract Changelog
+        if: github.event_name == 'push'
         id: extract_changelog
         run: |
           VERSION=${GITHUB_REF#refs/tags/v}
@@ -52,6 +77,7 @@ jobs:
           fi
 
       - name: Create GitHub Release
+        if: github.event_name == 'push'
         uses: softprops/action-gh-release@v2
         with:
           body_path: release_notes.md
